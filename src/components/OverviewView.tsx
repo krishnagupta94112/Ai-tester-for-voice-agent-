@@ -146,7 +146,15 @@ export function OverviewView({
           <div>
             <h2 className="text-base font-semibold text-slate-900">Runner Controls</h2>
             <p className="text-xs text-slate-500 mt-1">
-              Sequential one-call-at-a-time execution against allowlisted endpoints only.
+              Strictly one live call at a time · saves after every call ·{' '}
+              <span className="font-mono tabular-nums">
+                {Math.round((state.interCallPauseMs ?? 45000) / 1000)}s
+              </span>{' '}
+              between calls ·{' '}
+              <span className="font-mono tabular-nums">
+                {Math.round((state.minPatientTurnGapMs ?? 4000) / 1000)}s
+              </span>{' '}
+              min patient-turn gap.
             </p>
           </div>
 
@@ -189,7 +197,7 @@ export function OverviewView({
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-red-700 rounded-lg hover:bg-red-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
               >
                 <Square className="w-3.5 h-3.5" />
-                {state.status === 'stopping' ? 'Stopping after current call…' : 'Stop now'}
+                {state.status === 'stopping' ? 'Stopping…' : 'Stop'}
               </button>
             )}
           </div>
@@ -374,36 +382,50 @@ export function OverviewView({
                 aria-hidden="true"
               />
             )}
-            <span className="capitalize">
-              {state.status === 'paused-quota' ? 'Paused (quota)' : state.status}
+            <span>
+              {state.status === 'running'
+                ? 'Running'
+                : state.status === 'stopping'
+                  ? 'Stopping'
+                  : state.status === 'paused-quota'
+                    ? 'Paused — quota'
+                    : state.status === 'stopped'
+                      ? 'Stopped'
+                      : 'Stopped'}
             </span>
           </div>
           <div className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
-            Round {state.roundNumber} · {formatDuration(state.elapsedMs)}
+            {state.status === 'paused-quota' && resumeLabel
+              ? `Retry at ${resumeLabel}`
+              : `Round ${state.roundNumber} · ${formatDuration(state.elapsedMs)}`}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">Current Run</div>
+          <div className="text-xs text-slate-500">Tests Completed</div>
           <div className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-            {state.runPassed + state.runFailed + state.runErrored}
+            {state.runPassed + state.runFailed + state.runErrored + (state.runStopped ?? 0)}
           </div>
           <div className="mt-1 text-xs font-mono tabular-nums">
             <span className="text-emerald-700">{state.runPassed} passed</span>
             <span className="text-slate-300 mx-1.5">·</span>
             <span className="text-red-700">{state.runFailed + state.runErrored} failed</span>
+            {(state.runStopped ?? 0) > 0 && (
+              <>
+                <span className="text-slate-300 mx-1.5">·</span>
+                <span className="text-amber-800">{state.runStopped} stopped</span>
+              </>
+            )}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">All-Time Runs</div>
+          <div className="text-xs text-slate-500">Model Calls (This Run)</div>
           <div className="mt-2 text-2xl font-semibold font-mono tabular-nums text-slate-900">
-            {state.allTimeTotal}
+            {state.modelCallsCount ?? 0}
           </div>
-          <div className="mt-1 text-xs font-mono tabular-nums">
-            <span className="text-emerald-700">{state.allTimePassed} passed</span>
-            <span className="text-slate-300 mx-1.5">·</span>
-            <span className="text-red-700">{state.allTimeFailed} failed</span>
+          <div className="mt-1 text-xs font-mono tabular-nums text-slate-500">
+            All-time: {state.allTimeTotal} ({state.allTimePassed}P / {state.allTimeFailed}F)
           </div>
         </div>
 
@@ -412,10 +434,13 @@ export function OverviewView({
           <div className="mt-2 text-sm font-semibold text-slate-900 truncate">
             {state.currentScenarioCode
               ? `${state.currentScenarioCode} (${state.currentScenarioIndex}/${state.totalPlannedInRound})`
-              : 'Idle'}
+              : state.status === 'paused-quota'
+                ? 'Waiting for quota reset'
+                : 'None'}
           </div>
           <div className="mt-1 text-xs text-slate-500 truncate">
-            {state.currentScenarioTitle || 'Waiting for next command'}
+            {state.currentScenarioTitle ||
+              (state.isContinuousOn ? 'Continuous mode armed' : 'Waiting for next command')}
           </div>
         </div>
       </section>

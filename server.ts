@@ -23,6 +23,7 @@ import {
   getScenarioResultById,
   getTrackedTestRecords,
   hasClaimedPasscode,
+  listAllResultsForExport,
   listFailures,
   listResultsByRun,
   listRuns,
@@ -32,7 +33,13 @@ import {
 } from './harness/db';
 import { isGeminiConfigured } from './harness/gemini';
 import { pruneOldCallAudio } from './harness/audio';
-import { formatTranscriptMarkdown, REPORTS_ROOT, resolveSafeReportPath } from './harness/reporter';
+import {
+  buildMorningFindingsMarkdown,
+  buildMorningTranscriptsMarkdown,
+  formatTranscriptMarkdown,
+  REPORTS_ROOT,
+  resolveSafeReportPath,
+} from './harness/reporter';
 import { harnessRunner } from './harness/runner';
 import { buildFixedScenarios, generateRandomScenario } from './harness/scenarios';
 import type { RunMode, TargetKey, TestCategory } from './harness/types';
@@ -40,6 +47,8 @@ import type { RunMode, TargetKey, TestCategory } from './harness/types';
 // Initialize SQLite database eagerly on boot and prune call audio older than 7 days
 getDb();
 pruneOldCallAudio(REPORTS_ROOT);
+// Auto-resume continuous testing if it was left ON prior to a crash or restart
+harnessRunner.resumeIfWasOn();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -316,6 +325,34 @@ app.get('/api/failures', requireAuth, (req, res) => {
 
 app.get('/api/bugs/recurring', requireAuth, (_req, res) => {
   res.json({ bugs: getRecurringBugs() });
+});
+
+app.get('/api/export/transcripts', requireAuth, (req, res) => {
+  const runId = req.query.runId ? String(req.query.runId).trim() : '';
+  if (runId && !getRunById(runId)) {
+    res.status(404).json({ error: 'Run not found.' });
+    return;
+  }
+  const results = listAllResultsForExport(runId || undefined);
+  const scopeLabel = runId || 'All runs';
+  const filename = runId ? `${runId}-transcripts.md` : 'dociscan-all-transcripts.md';
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(buildMorningTranscriptsMarkdown(results, scopeLabel));
+});
+
+app.get('/api/export/findings', requireAuth, (req, res) => {
+  const runId = req.query.runId ? String(req.query.runId).trim() : '';
+  if (runId && !getRunById(runId)) {
+    res.status(404).json({ error: 'Run not found.' });
+    return;
+  }
+  const results = listAllResultsForExport(runId || undefined);
+  const scopeLabel = runId || 'All runs';
+  const filename = runId ? `${runId}-findings.md` : 'dociscan-all-findings.md';
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(buildMorningFindingsMarkdown(results, scopeLabel));
 });
 
 app.get('/api/results/:resultId', requireAuth, (req, res) => {

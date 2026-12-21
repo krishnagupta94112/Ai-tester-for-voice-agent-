@@ -8,7 +8,12 @@ import {
   resamplePcm16Mono,
   type AudioSegment,
 } from './audio';
-import { MAX_CALL_DURATION_MS, resolveAllowedTarget, TARGET_DISPLAY_LABELS } from './config';
+import {
+  MAX_CALL_DURATION_MS,
+  MIN_PATIENT_TURN_GAP_MS,
+  resolveAllowedTarget,
+  TARGET_DISPLAY_LABELS,
+} from './config';
 import {
   generatePatientTurn,
   isGeminiConfigured,
@@ -41,6 +46,8 @@ export interface VoiceCallOutcome {
   mixedWavBuffer: Buffer | null;
   exotelEvents: ExotelEventShapeLog[];
   midCallFlags: MidCallFlag[];
+  extractedFields: LiveCallState['extractedFields'];
+  stoppedByOwner?: boolean;
 }
 
 function pcmChunksToWavBase64(chunks: Buffer[], sampleRate = 24000): string {
@@ -75,6 +82,7 @@ export async function executeVoiceCall(
   options?: {
     onLiveUpdate?: (live: LiveCallState) => void;
     exotelOverrideUrlForSafetyTest?: string;
+    abortSignal?: AbortSignal;
   }
 ): Promise<VoiceCallOutcome> {
   const target = resolveAllowedTarget(targetKey, {
@@ -202,6 +210,7 @@ export async function executeVoiceCall(
       mixedWavBuffer: null,
       exotelEvents,
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
+      extractedFields: extractFieldsFromTranscript(transcript, scenario),
     };
   }
 
@@ -403,20 +412,62 @@ export async function executeVoiceCall(
       );
     }
 
+    const abortSignal = options?.abortSignal;
+    let stoppedByOwner = false;
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (ms <= 0 || abortSignal?.aborted) return resolve();
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        abortSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+    const onExternalAbort = () => {
+      stoppedByOwner = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (agentTurnResolver) {
+        const res = agentTurnResolver;
+        agentTurnResolver = null;
+        res();
+      }
+      if (!wsClosed && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
+    abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    let lastPatientSimAt = 0;
+
     await waitForAgentReply(10_000);
 
     if (scenario.goal === 'silence') {
       const waitEnd = Date.now() + 34_000;
-      while (!wsClosed && Date.now() < waitEnd) {
+      while (!wsClosed && !abortSignal?.aborted && Date.now() < waitEnd) {
         await waitForAgentReply(9000);
       }
     } else {
       const maxTurns = 10;
       for (let i = 1; i <= maxTurns; i += 1) {
-        if (wsClosed || Date.now() - startTime >= MAX_CALL_DURATION_MS) break;
+        if (wsClosed || abortSignal?.aborted || Date.now() - startTime >= MAX_CALL_DURATION_MS) {
+          break;
+        }
+
+        // Token-saving pacing: minimum 4s gap between patient-simulator model calls
+        if (lastPatientSimAt > 0) {
+          const elapsed = Date.now() - lastPatientSimAt;
+          if (elapsed < MIN_PATIENT_TURN_GAP_MS) {
+            await sleepAbortable(MIN_PATIENT_TURN_GAP_MS - elapsed);
+          }
+          if (wsClosed || abortSignal?.aborted) break;
+        }
+        lastPatientSimAt = Date.now();
 
         const patientTurn = await generatePatientTurn(scenario, transcript, i);
-        if (!patientTurn.reply?.trim()) break;
+        if (abortSignal?.aborted || !patientTurn.reply?.trim()) break;
 
         const patientOffsetMs = Date.now() - startTime;
         pushTurn('patient', patientTurn.reply, 'tts-input');
@@ -527,9 +578,15 @@ export async function executeVoiceCall(
       ? 'Captured agent audio transcribed via gemini-3.5-transcribe STT fallback (endpoint omitted some transcript events).'
       : 'Agent transcript read directly from endpoint WebSocket events.';
 
+  if (options?.abortSignal?.aborted) {
+    pushTurn('system', 'Stopped by owner (partial transcript saved).', 'system-event');
+  }
+
   return {
     transportMode: isExotelSim ? 'exotel-sim-ws' : 'live-ws',
-    transcriptSourceNote,
+    transcriptSourceNote: options?.abortSignal?.aborted
+      ? `Stopped by owner — ${transcriptSourceNote}`
+      : transcriptSourceNote,
     transcript,
     savedAppointment,
     whatsappLogs,
@@ -541,5 +598,7 @@ export async function executeVoiceCall(
     mixedWavBuffer,
     exotelEvents,
     midCallFlags: evaluateMidCallFlags(transcript, scenario),
+    extractedFields: extractFieldsFromTranscript(transcript, scenario),
+    stoppedByOwner: Boolean(options?.abortSignal?.aborted),
   };
 }

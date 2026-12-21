@@ -15,7 +15,7 @@ export type BugSeverity =
 
 export type RunMode = 'continuous' | 'one-round' | 'smoke' | 'scenarios' | 'category';
 
-export type RunnerStatus = 'idle' | 'running' | 'stopping' | 'paused-quota';
+export type RunnerStatus = 'idle' | 'running' | 'stopping' | 'paused-quota' | 'stopped';
 
 export type ScenarioGoal =
   | 'book'
@@ -277,7 +277,7 @@ export interface ScenarioRunResult {
   targetKey: TargetKey;
   targetLabel?: string;
   targetUrl: string;
-  status: 'PASS' | 'FAIL' | 'ERROR';
+  status: 'PASS' | 'FAIL' | 'ERROR' | 'STOPPED';
   durationMs: number;
   transportMode: 'live-ws' | 'exotel-sim-ws' | 'sip-rtp' | 'mocked-whatsapp-db' | 'unreachable';
   transcriptSourceNote: string;
@@ -295,6 +295,8 @@ export interface ScenarioRunResult {
   exotelEvents?: ExotelEventShapeLog[];
   sipTelemetry?: SipCallTelemetry;
   midCallFlags?: MidCallFlag[];
+  extractedFields?: LiveExtractedFields;
+  stoppedByOwner?: boolean;
   bugs: BugRecord[];
   startedAt: string;
   finishedAt: string;
@@ -313,6 +315,8 @@ export interface RunSummary {
   passed: number;
   failed: number;
   errored: number;
+  stoppedCount?: number;
+  modelCallsCount?: number;
   status: 'running' | 'completed' | 'stopped' | 'paused-quota' | 'failed';
   startedAt: string;
   finishedAt?: string;
@@ -357,6 +361,11 @@ export interface RunnerStateSnapshot {
   runPassed: number;
   runFailed: number;
   runErrored: number;
+  runStopped: number;
+  modelCallsCount: number;
+  interCallPauseMs: number;
+  minPatientTurnGapMs: number;
+  isContinuousOn: boolean;
   allTimeTotal: number;
   allTimePassed: number;
   allTimeFailed: number;
@@ -368,4 +377,20 @@ export interface RunnerStateSnapshot {
   lastError: string | null;
   stopRequested: boolean;
   liveCall: LiveCallState | null;
+}
+
+export interface PersistedRunnerState {
+  isOn: boolean;
+  runId: string | null;
+  targetKey: TargetKey;
+  sipIceMode: SipIceMode;
+  categories: TestCategory[];
+  generatedPerRound: number;
+  roundNumber: number;
+  nextScenarioIndex: number;
+  modelCallsCount: number;
+  status: RunnerStatus;
+  resumeAt: string | null;
+  pauseReason: string | null;
+  updatedAt: string;
 }

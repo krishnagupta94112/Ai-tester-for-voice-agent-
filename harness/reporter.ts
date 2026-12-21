@@ -55,18 +55,35 @@ export function buildRecurringBugsFromResults(results: ScenarioRunResult[]): Rec
 }
 
 export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
+  const statusLabel = result.stoppedByOwner
+    ? `${result.status} (stopped by owner)`
+    : result.status;
   const lines: string[] = [
     `# ${result.scenarioCode} — ${result.scenarioTitle}`,
     '',
+    `- **Run ID:** \`${result.runId}\``,
     `- **Target Label:** ${result.targetLabel || (result.targetKey === 'exotel' ? 'Exotel simulation' : result.targetKey === 'sip' ? 'SIP call' : result.targetKey)}`,
     `- **Category:** ${CATEGORY_LABELS[result.category]}`,
-    `- **Status:** ${result.status}`,
+    `- **Status:** ${statusLabel}`,
     `- **Target:** \`${result.targetUrl}\` (${result.transportMode})`,
     `- **Duration:** ${(result.durationMs / 1000).toFixed(2)}s`,
     `- **Transcript source:** ${result.transcriptSourceNote}`,
     `- **Max gap:** ${result.maxGapMs}ms`,
     `- **Emergency detected:** ${result.emergencyDetected ? 'yes' : 'no'}`,
   ];
+
+  if (result.extractedFields && Object.values(result.extractedFields).some(Boolean)) {
+    const f = result.extractedFields;
+    const parts = [
+      f.name ? `name=${f.name}` : '',
+      f.age ? `age=${f.age}` : '',
+      f.phone ? `phone=${f.phone}` : '',
+      f.doctor ? `doctor=${f.doctor}` : '',
+      f.date ? `date=${f.date}` : '',
+      f.time ? `time=${f.time}` : '',
+    ].filter(Boolean);
+    lines.push(`- **Captured fields:** ${parts.join(' | ')}`);
+  }
 
   if (result.audioRelativePath) {
     lines.push(`- **Call audio (mixed 8kHz WAV, 7-day retention):** \`${result.audioRelativePath}\``);
@@ -200,7 +217,8 @@ export function writeRunReportFiles(run: RunSummary, results: ScenarioRunResult[
     `- **Status:** ${run.status}`,
     `- **Started:** ${run.startedAt}`,
     `- **Duration:** ${(run.durationMs / 1000).toFixed(2)}s`,
-    `- **Results:** ${run.passed} passed / ${run.failed} failed / ${run.errored} error (${results.length} total)`,
+    `- **Results:** ${run.passed} passed / ${run.failed} failed / ${run.errored} error / ${run.stoppedCount ?? 0} stopped (${results.length} total)`,
+    `- **Model calls made:** ${run.modelCallsCount ?? 0}`,
     '',
     '## Summary Table',
     '',
@@ -259,4 +277,94 @@ export function writeRunReportFiles(run: RunSummary, results: ScenarioRunResult[
 
   fs.writeFileSync(path.join(dir, 'report.md'), md.join('\n') + '\n', 'utf8');
   return path.relative(process.cwd(), dir);
+}
+
+/**
+ * Morning export: bundles full transcripts across a run or all runs,
+ * explicitly keeping partial/stopped calls marked "stopped by owner".
+ */
+export function buildMorningTranscriptsMarkdown(
+  results: ScenarioRunResult[],
+  scopeLabel: string
+): string {
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const errored = results.filter((r) => r.status === 'ERROR').length;
+  const stopped = results.filter((r) => r.status === 'STOPPED' || r.stoppedByOwner).length;
+
+  const lines: string[] = [
+    `# Dociscan QA Morning Transcripts — ${scopeLabel}`,
+    '',
+    `- **Generated:** ${new Date().toISOString()}`,
+    `- **Total calls included:** ${results.length} (${passed} passed / ${failed} failed / ${errored} error / ${stopped} stopped by owner)`,
+    '',
+  ];
+
+  if (results.length === 0) {
+    lines.push('_No recorded calls in this selection._', '');
+    return lines.join('\n');
+  }
+
+  for (const r of results) {
+    lines.push('---', '', formatTranscriptMarkdown(r));
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Morning export: collapses repeated bugs across calls into one finding with count,
+ * and explicitly notes partial/stopped calls.
+ */
+export function buildMorningFindingsMarkdown(
+  results: ScenarioRunResult[],
+  scopeLabel: string
+): string {
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const errored = results.filter((r) => r.status === 'ERROR').length;
+  const stoppedResults = results.filter((r) => r.status === 'STOPPED' || r.stoppedByOwner);
+  const skippedJudgeCount = results.filter(
+    (r) => r.modelJudge.skippedReason === 'model judge skipped (token saving)'
+  ).length;
+  const recurring = buildRecurringBugsFromResults(results);
+
+  const lines: string[] = [
+    `# Dociscan QA Morning Findings — ${scopeLabel}`,
+    '',
+    `- **Generated:** ${new Date().toISOString()}`,
+    `- **Calls reviewed:** ${results.length} (${passed} passed / ${failed} failed / ${errored} error / ${stoppedResults.length} stopped by owner)`,
+    `- **Unique findings (repeats collapsed):** ${recurring.length}`,
+    `- **Token-saving skips (model judge skipped):** ${skippedJudgeCount}`,
+    '',
+    '## Collapsed Findings',
+    '',
+  ];
+
+  if (recurring.length === 0) {
+    lines.push('_No bugs recorded across this selection._', '');
+  } else {
+    lines.push(
+      '| Finding | Severity | Category | Count | Scenarios Hit | Sample Quote | Expected |',
+      '| --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const rb of recurring) {
+      lines.push(
+        `| ${rb.summary.replace(/\|/g, '\\|')} | ${rb.severity} | ${CATEGORY_LABELS[rb.category]} | ${rb.occurrenceCount} | ${rb.scenarioCount} (${rb.scenarios.join(', ')}) | T${rb.sampleTurn}: "${(rb.sampleQuote || '(none)').replace(/\|/g, '\\|').replace(/\n/g, ' ')}" | ${rb.sampleExpected.replace(/\|/g, '\\|')} |`
+      );
+    }
+    lines.push('');
+  }
+
+  if (stoppedResults.length > 0) {
+    lines.push('## Stopped Calls (Partial Results Preserved)', '');
+    for (const sr of stoppedResults) {
+      lines.push(
+        `- **${sr.runId} · ${sr.scenarioCode} — ${sr.scenarioTitle}:** stopped by owner (${sr.transcript.length} turns saved)`
+      );
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
 }

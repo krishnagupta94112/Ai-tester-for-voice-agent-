@@ -25,11 +25,35 @@ export function HistoryView({
   return (
     <div className="space-y-6">
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-100">
-          <h2 className="text-base font-semibold text-slate-900">Run History</h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            All runs persist in SQLite on the test server and survive restarts.
-          </p>
+        <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Run History</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              All runs persist in SQLite on the test server and survive restarts.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                downloadAuthenticatedFile('/api/export/transcripts', 'dociscan-all-transcripts.md')
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download Transcripts (All runs)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadAuthenticatedFile('/api/export/findings', 'dociscan-all-findings.md')
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download Findings (All runs)
+            </button>
+          </div>
         </div>
 
         {runs.length === 0 ? (
@@ -46,7 +70,8 @@ export function HistoryView({
                   <th className="px-4 py-3">Target</th>
                   <th className="px-4 py-3">Mode</th>
                   <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Pass / Fail / Err</th>
+                  <th className="px-4 py-3 text-right">Pass / Fail / Err / Stop</th>
+                  <th className="px-4 py-3 text-right">Model Calls</th>
                   <th className="px-4 py-3 text-right">Duration</th>
                   <th className="px-6 py-3 text-right">Reports</th>
                 </tr>
@@ -81,6 +106,11 @@ export function HistoryView({
                       <span className="text-red-700">{r.failed}</span>
                       <span className="text-slate-300 mx-1">/</span>
                       <span className="text-amber-700">{r.errored}</span>
+                      <span className="text-slate-300 mx-1">/</span>
+                      <span className="text-slate-600">{r.stoppedCount ?? 0}</span>
+                    </td>
+                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-right text-slate-700 whitespace-nowrap">
+                      {r.modelCallsCount ?? 0}
                     </td>
                     <td className="px-4 py-3 text-xs font-mono tabular-nums text-right text-slate-600 whitespace-nowrap">
                       {formatDuration(r.durationMs)}
@@ -132,13 +162,43 @@ export function HistoryView({
 
       {selectedRun && (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Scenarios in <span className="font-mono">{selectedRun.runId}</span>
-            </h3>
-            {selectedRun.limitations.length > 0 && (
-              <p className="text-xs text-slate-500 mt-1">{selectedRun.limitations[0]}</p>
-            )}
+          <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Scenarios in <span className="font-mono">{selectedRun.runId}</span>
+              </h3>
+              {selectedRun.limitations.length > 0 && (
+                <p className="text-xs text-slate-500 mt-1">{selectedRun.limitations[0]}</p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticatedFile(
+                    `/api/export/transcripts?runId=${encodeURIComponent(selectedRun.runId)}`,
+                    `${selectedRun.runId}-transcripts.md`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Transcripts
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadAuthenticatedFile(
+                    `/api/export/findings?runId=${encodeURIComponent(selectedRun.runId)}`,
+                    `${selectedRun.runId}-findings.md`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Findings
+              </button>
+            </div>
           </div>
 
           {loadingDetails ? (
@@ -180,10 +240,12 @@ export function HistoryView({
                               ? 'text-emerald-700'
                               : res.status === 'FAIL'
                                 ? 'text-red-700'
-                                : 'text-amber-700'
+                                : res.status === 'STOPPED'
+                                  ? 'text-amber-800'
+                                  : 'text-amber-700'
                           }
                         >
-                          {res.status}
+                          {res.stoppedByOwner ? 'STOPPED (owner)' : res.status}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs font-mono tabular-nums text-right text-slate-700">

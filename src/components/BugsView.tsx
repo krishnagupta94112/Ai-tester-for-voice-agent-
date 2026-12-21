@@ -1,4 +1,6 @@
 import React from 'react';
+import { Download } from 'lucide-react';
+import { downloadAuthenticatedFile } from '../api';
 import { CATEGORY_LABELS, type RecurringBug } from '../types';
 
 interface BugsViewProps {
@@ -8,12 +10,36 @@ interface BugsViewProps {
 export function BugsView({ bugs }: BugsViewProps) {
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-5">
-        <h2 className="text-base font-semibold text-slate-900">Top Recurring Bugs</h2>
-        <p className="text-xs text-slate-500 mt-0.5">
-          Bugs aggregated across all saved runs and sorted by distinct scenarios impacted so you
-          fix the highest-impact issues first.
-        </p>
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Top Recurring Bugs</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Bugs aggregated across all saved runs and sorted by distinct scenarios impacted so you
+            fix the highest-impact issues first.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() =>
+              downloadAuthenticatedFile('/api/export/transcripts', 'dociscan-all-transcripts.md')
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download Transcripts
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              downloadAuthenticatedFile('/api/export/findings', 'dociscan-all-findings.md')
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download Findings
+          </button>
+        </div>
       </div>
 
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">

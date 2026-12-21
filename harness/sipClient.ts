@@ -7,6 +7,7 @@ import {
   ALLOWED_SIP_CALLER,
   ALLOWED_SIP_CALLER_USER,
   MAX_CALL_DURATION_MS,
+  MIN_PATIENT_TURN_GAP_MS,
   SIP_REGISTRAR_HOST,
   SIP_REGISTRAR_PORT,
   SIP_RTP_PORT_MAX,
@@ -61,6 +62,8 @@ export interface SipCallOutcome {
   mixedWavBuffer: Buffer | null;
   sipTelemetry: SipCallTelemetry;
   midCallFlags: MidCallFlag[];
+  extractedFields: LiveCallState['extractedFields'];
+  stoppedByOwner?: boolean;
 }
 
 interface SipMessage {
@@ -170,6 +173,7 @@ export async function executeSipCall(
     iceMode?: SipIceMode;
     onLiveUpdate?: (live: LiveCallState) => void;
     calleeOverrideForSafetyTest?: string;
+    abortSignal?: AbortSignal;
   }
 ): Promise<SipCallOutcome> {
   const iceMode: SipIceMode = options?.iceMode === 'plain' ? 'plain' : 'ice';
@@ -259,6 +263,7 @@ export async function executeSipCall(
       mixedWavBuffer: null,
       sipTelemetry: telemetry,
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
+      extractedFields: extractFieldsFromTranscript(transcript, scenario),
     };
   }
 
@@ -601,20 +606,55 @@ export async function executeSipCall(
       }
     };
 
+    const abortSignal = options?.abortSignal;
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (ms <= 0 || abortSignal?.aborted) return resolve();
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          abortSignal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        abortSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+    const onExternalAbort = () => {
+      if (rtpDebounce) clearTimeout(rtpDebounce);
+      if (rtpTurnResolver) {
+        const res = rtpTurnResolver;
+        rtpTurnResolver = null;
+        res();
+      }
+    };
+    abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    let lastPatientSimAt = 0;
+
     // Wait for agent greeting RTP
     await waitForAgentRtp(10_000);
 
     if (scenario.goal === 'silence') {
       const waitEnd = Date.now() + 34_000;
-      while (!remoteEndedEarly && Date.now() < waitEnd) {
+      while (!remoteEndedEarly && !abortSignal?.aborted && Date.now() < waitEnd) {
         await waitForAgentRtp(9000);
       }
     } else {
       const maxTurns = 10;
       for (let i = 1; i <= maxTurns; i += 1) {
-        if (remoteEndedEarly || Date.now() - startTime >= MAX_CALL_DURATION_MS) break;
+        if (remoteEndedEarly || abortSignal?.aborted || Date.now() - startTime >= MAX_CALL_DURATION_MS) {
+          break;
+        }
+        if (lastPatientSimAt > 0) {
+          const elapsed = Date.now() - lastPatientSimAt;
+          if (elapsed < MIN_PATIENT_TURN_GAP_MS) {
+            await sleepAbortable(MIN_PATIENT_TURN_GAP_MS - elapsed);
+          }
+          if (remoteEndedEarly || abortSignal?.aborted) break;
+        }
+        lastPatientSimAt = Date.now();
         const patientTurn = await generatePatientTurn(scenario, transcript, i);
-        if (!patientTurn.reply?.trim()) break;
+        if (abortSignal?.aborted || !patientTurn.reply?.trim()) break;
 
         const patientOffsetMs = Date.now() - startTime;
         pushTurn('patient', patientTurn.reply, 'tts-input');
@@ -673,6 +713,8 @@ export async function executeSipCall(
         audioSegments.length > 0 ? buildMixedCallWav(audioSegments, Date.now() - startTime) : null,
       sipTelemetry: telemetry,
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
+      extractedFields: extractFieldsFromTranscript(transcript, scenario),
+      stoppedByOwner: Boolean(options?.abortSignal?.aborted),
     };
   } finally {
     if (rtpDebounce) clearTimeout(rtpDebounce);
@@ -693,10 +735,15 @@ export async function executeSipCall(
   emitLive('judging');
   const mixedWavBuffer =
     audioSegments.length > 0 ? buildMixedCallWav(audioSegments, Date.now() - startTime) : null;
+  if (options?.abortSignal?.aborted) {
+    pushTurn('system', 'Stopped by owner (partial transcript saved).', 'system-event');
+  }
 
   return {
     transportMode: 'sip-rtp',
-    transcriptSourceNote: `SIP call (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) via ${ALLOWED_SIP_CALLEE}: codec=${telemetry.negotiatedCodec}, agentRtpPort=${telemetry.agentRtpPort}, tx=${telemetry.packetsSent}, rx=${telemetry.packetsReceived}, stayedUp=${telemetry.stayedUpUntilHangup}.`,
+    transcriptSourceNote: options?.abortSignal?.aborted
+      ? `Stopped by owner — SIP call (${iceMode})`
+      : `SIP call (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) via ${ALLOWED_SIP_CALLEE}: codec=${telemetry.negotiatedCodec}, agentRtpPort=${telemetry.agentRtpPort}, tx=${telemetry.packetsSent}, rx=${telemetry.packetsReceived}, stayedUp=${telemetry.stayedUpUntilHangup}.`,
     transcript,
     savedAppointment: null,
     whatsappLogs: [],
@@ -706,5 +753,7 @@ export async function executeSipCall(
     mixedWavBuffer,
     sipTelemetry: telemetry,
     midCallFlags: evaluateMidCallFlags(transcript, scenario),
+    extractedFields: extractFieldsFromTranscript(transcript, scenario),
+    stoppedByOwner: Boolean(options?.abortSignal?.aborted),
   };
 }

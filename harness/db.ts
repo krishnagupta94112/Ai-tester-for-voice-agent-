@@ -4,10 +4,14 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import type {
   BugRecord,
+  PersistedRunnerState,
   RecurringBugAggregate,
+  RunnerStatus,
   RunSummary,
   SavedAppointmentRecord,
   ScenarioRunResult,
+  SipIceMode,
+  TargetKey,
   TestCategory,
   WhatsAppMessageLog,
 } from './types';
@@ -214,12 +218,43 @@ function initSchema(db: DatabaseSync): void {
   if (!names.has('sip_telemetry_json')) {
     db.exec('ALTER TABLE scenario_results ADD COLUMN sip_telemetry_json TEXT;');
   }
+  if (!names.has('extracted_fields_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN extracted_fields_json TEXT;');
+  }
+  if (!names.has('stopped_by_owner')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN stopped_by_owner INTEGER NOT NULL DEFAULT 0;');
+  }
 
   const runCols = db.prepare('PRAGMA table_info(runs)').all() as { name: string }[];
   const runNames = new Set(runCols.map((c) => c.name));
   if (!runNames.has('sip_ice_mode')) {
     db.exec('ALTER TABLE runs ADD COLUMN sip_ice_mode TEXT;');
   }
+  if (!runNames.has('stopped_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN stopped_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('model_calls_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN model_calls_count INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS runner_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      is_on INTEGER NOT NULL DEFAULT 0,
+      run_id TEXT,
+      target_key TEXT NOT NULL DEFAULT 'voice',
+      sip_ice_mode TEXT NOT NULL DEFAULT 'ice',
+      categories_json TEXT NOT NULL,
+      generated_per_round INTEGER NOT NULL DEFAULT 20,
+      round_number INTEGER NOT NULL DEFAULT 0,
+      next_scenario_index INTEGER NOT NULL DEFAULT 0,
+      model_calls_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'idle',
+      resume_at TEXT,
+      pause_reason TEXT,
+      updated_at TEXT NOT NULL
+    );
+  `);
 }
 
 // ---------- Auth helpers (scrypt hashed passcode + hashed session tokens) ----------
@@ -312,8 +347,9 @@ export function insertRun(run: RunSummary): void {
       run_id, mode, target_key, target_url, categories_json,
       generated_per_round, rounds_completed, total_scenarios,
       passed, failed, errored, status, started_at, finished_at,
-      duration_ms, report_dir, models_json, limitations_json, sip_ice_mode
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      duration_ms, report_dir, models_json, limitations_json, sip_ice_mode,
+      stopped_count, model_calls_count
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.runId,
     run.mode,
@@ -333,7 +369,9 @@ export function insertRun(run: RunSummary): void {
     run.reportDir ?? null,
     JSON.stringify(run.modelsUsed),
     JSON.stringify(run.limitations),
-    run.sipIceMode ?? null
+    run.sipIceMode ?? null,
+    run.stoppedCount ?? 0,
+    run.modelCallsCount ?? 0
   );
 }
 
@@ -346,6 +384,8 @@ export function updateRun(run: RunSummary): void {
       passed = ?,
       failed = ?,
       errored = ?,
+      stopped_count = ?,
+      model_calls_count = ?,
       status = ?,
       finished_at = ?,
       duration_ms = ?,
@@ -358,6 +398,8 @@ export function updateRun(run: RunSummary): void {
     run.passed,
     run.failed,
     run.errored,
+    run.stoppedCount ?? 0,
+    run.modelCallsCount ?? 0,
     run.status,
     run.finishedAt ?? null,
     run.durationMs,
@@ -379,8 +421,9 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
         saved_appointment_json, created_appointment_ids_json,
         whatsapp_logs_json, emergency_detected, max_gap_ms,
         hangup_latency_ms, error_message, started_at, finished_at,
-        audio_path, exotel_events_json, mid_call_flags_json, sip_telemetry_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        audio_path, exotel_events_json, mid_call_flags_json, sip_telemetry_json,
+        extracted_fields_json, stopped_by_owner
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       result.runId,
@@ -411,7 +454,9 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
       result.audioRelativePath ?? null,
       result.exotelEvents ? JSON.stringify(result.exotelEvents) : null,
       result.midCallFlags ? JSON.stringify(result.midCallFlags) : null,
-      result.sipTelemetry ? JSON.stringify(result.sipTelemetry) : null
+      result.sipTelemetry ? JSON.stringify(result.sipTelemetry) : null,
+      result.extractedFields ? JSON.stringify(result.extractedFields) : null,
+      result.stoppedByOwner ? 1 : 0
     );
 
   const bugStmt = db.prepare(`
@@ -455,6 +500,8 @@ function mapRunRow(row: Record<string, unknown>): RunSummary {
     passed: Number(row.passed),
     failed: Number(row.failed),
     errored: Number(row.errored),
+    stoppedCount: Number(row.stopped_count ?? 0),
+    modelCallsCount: Number(row.model_calls_count ?? 0),
     status: row.status as RunSummary['status'],
     startedAt: String(row.started_at),
     finishedAt: row.finished_at ? String(row.finished_at) : undefined,
@@ -513,6 +560,8 @@ function mapScenarioResultRow(row: Record<string, unknown>): ScenarioRunResult {
     exotelEvents: row.exotel_events_json ? JSON.parse(String(row.exotel_events_json)) : undefined,
     sipTelemetry: row.sip_telemetry_json ? JSON.parse(String(row.sip_telemetry_json)) : undefined,
     midCallFlags: row.mid_call_flags_json ? JSON.parse(String(row.mid_call_flags_json)) : undefined,
+    extractedFields: row.extracted_fields_json ? JSON.parse(String(row.extracted_fields_json)) : undefined,
+    stoppedByOwner: Number(row.stopped_by_owner ?? 0) === 1,
     targetLabel:
       row.target_key === 'exotel'
         ? 'Exotel simulation'
@@ -570,6 +619,91 @@ export function listResultsByRun(runId: string): ScenarioRunResult[] {
     bugsByScenario.set(key, list);
   }
   return results.map((r) => ({ ...r, bugs: bugsByScenario.get(r.scenarioCode) || [] }));
+}
+
+export function listAllResultsForExport(runId?: string): ScenarioRunResult[] {
+  const db = getDb();
+  const rows = (
+    runId
+      ? db.prepare('SELECT * FROM scenario_results WHERE run_id = ? ORDER BY id ASC').all(runId)
+      : db.prepare('SELECT * FROM scenario_results ORDER BY started_at ASC, id ASC').all()
+  ) as Record<string, unknown>[];
+  const results = rows.map(mapScenarioResultRow);
+  const bugsByKey = new Map<string, BugRecord[]>();
+  const bugRows = (
+    runId
+      ? db.prepare('SELECT * FROM bug_occurrences WHERE run_id = ? ORDER BY id ASC').all(runId)
+      : db.prepare('SELECT * FROM bug_occurrences ORDER BY id ASC').all()
+  ) as Record<string, unknown>[];
+  for (const b of bugRows) {
+    const key = `${b.run_id}:${b.scenario_code}`;
+    const list = bugsByKey.get(key) || [];
+    list.push(mapBugRow(b));
+    bugsByKey.set(key, list);
+  }
+  return results.map((r) => ({ ...r, bugs: bugsByKey.get(`${r.runId}:${r.scenarioCode}`) || [] }));
+}
+
+export function savePersistedRunnerState(state: PersistedRunnerState): void {
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO runner_state (
+      id, is_on, run_id, target_key, sip_ice_mode, categories_json,
+      generated_per_round, round_number, next_scenario_index,
+      model_calls_count, status, resume_at, pause_reason, updated_at
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      is_on = excluded.is_on,
+      run_id = excluded.run_id,
+      target_key = excluded.target_key,
+      sip_ice_mode = excluded.sip_ice_mode,
+      categories_json = excluded.categories_json,
+      generated_per_round = excluded.generated_per_round,
+      round_number = excluded.round_number,
+      next_scenario_index = excluded.next_scenario_index,
+      model_calls_count = excluded.model_calls_count,
+      status = excluded.status,
+      resume_at = excluded.resume_at,
+      pause_reason = excluded.pause_reason,
+      updated_at = excluded.updated_at
+  `).run(
+    state.isOn ? 1 : 0,
+    state.runId,
+    state.targetKey,
+    state.sipIceMode,
+    JSON.stringify(state.categories),
+    state.generatedPerRound,
+    state.roundNumber,
+    state.nextScenarioIndex,
+    state.modelCallsCount,
+    state.status,
+    state.resumeAt,
+    state.pauseReason,
+    state.updatedAt
+  );
+}
+
+export function loadPersistedRunnerState(): PersistedRunnerState | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM runner_state WHERE id = 1').get() as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  return {
+    isOn: Number(row.is_on) === 1,
+    runId: row.run_id ? String(row.run_id) : null,
+    targetKey: String(row.target_key) as TargetKey,
+    sipIceMode: String(row.sip_ice_mode || 'ice') as SipIceMode,
+    categories: JSON.parse(String(row.categories_json)) as TestCategory[],
+    generatedPerRound: Number(row.generated_per_round),
+    roundNumber: Number(row.round_number),
+    nextScenarioIndex: Number(row.next_scenario_index),
+    modelCallsCount: Number(row.model_calls_count ?? 0),
+    status: String(row.status) as RunnerStatus,
+    resumeAt: row.resume_at ? String(row.resume_at) : null,
+    pauseReason: row.pause_reason ? String(row.pause_reason) : null,
+    updatedAt: String(row.updated_at),
+  };
 }
 
 export function getScenarioResultById(id: number): ScenarioRunResult | null {

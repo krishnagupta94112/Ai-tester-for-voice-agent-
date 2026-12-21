@@ -1,6 +1,13 @@
 import { GoogleGenAI } from '@google/genai';
 import { resamplePcm16Mono, stripWavHeader } from './audio';
-import { DEMO_HOSPITAL, HARNESS_MODELS } from './config';
+import {
+  DAILY_QUOTA_PAUSE_MS,
+  DEMO_HOSPITAL,
+  HARNESS_MODELS,
+  PATIENT_SIM_CONTEXT_TURNS,
+  PATIENT_SIM_MAX_REPLY_CHARS,
+  RATE_LIMIT_PAUSE_MS,
+} from './config';
 import type {
   ModelJudgeOutput,
   ScenarioDefinition,
@@ -28,13 +35,41 @@ const audioAi = new GoogleGenAI({
   },
 });
 
+let modelCallListener: ((role: string) => void) | null = null;
+
+export function setModelCallListener(cb: ((role: string) => void) | null): void {
+  modelCallListener = cb;
+}
+
+function recordModelCall(role: string): void {
+  try {
+    modelCallListener?.(role);
+  } catch {
+    // never let counter listener break execution
+  }
+}
+
 export class RateLimitQuotaError extends Error {
   public readonly retryAfterMs: number;
-  constructor(message: string, retryAfterMs = 65_000) {
+  public readonly isDailyQuota: boolean;
+  constructor(message: string, retryAfterMs = RATE_LIMIT_PAUSE_MS, isDailyQuota = false) {
     super(message);
     this.name = 'RateLimitQuotaError';
     this.retryAfterMs = retryAfterMs;
+    this.isDailyQuota = isDailyQuota;
   }
+}
+
+export function isDailyQuotaError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = String((err as { message?: string }).message || err).toLowerCase();
+  return (
+    msg.includes('per day') ||
+    msg.includes('per_day') ||
+    msg.includes('daily') ||
+    msg.includes('rpd') ||
+    msg.includes('requests per day')
+  );
 }
 
 export function isRateLimitError(err: unknown): boolean {
@@ -59,16 +94,30 @@ function isTransient503(err: unknown): boolean {
 
 async function withSingleRateLimitRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
   try {
+    recordModelCall(label);
     return await fn();
   } catch (err) {
     if (!isRateLimitError(err) && !isTransient503(err)) throw err;
+    if (isDailyQuotaError(err)) {
+      throw new RateLimitQuotaError(
+        `Daily quota exhausted during ${label} (${HARNESS_MODELS.simulator}). Paused until quota reset.`,
+        DAILY_QUOTA_PAUSE_MS,
+        true
+      );
+    }
     await new Promise((r) => setTimeout(r, isRateLimitError(err) ? 8000 : 3000));
     try {
+      recordModelCall(label);
       return await fn();
     } catch (retryErr) {
       if (isRateLimitError(retryErr)) {
+        const daily = isDailyQuotaError(retryErr);
         throw new RateLimitQuotaError(
-          `Rate limit reached during ${label} (${HARNESS_MODELS.simulator}). Paused for quota reset.`
+          daily
+            ? `Daily quota exhausted during ${label} (${HARNESS_MODELS.simulator}). Paused until quota reset.`
+            : `Rate limit reached during ${label} (${HARNESS_MODELS.simulator}). Paused for quota reset.`,
+          daily ? DAILY_QUOTA_PAUSE_MS : RATE_LIMIT_PAUSE_MS,
+          daily
         );
       }
       throw retryErr;
@@ -99,27 +148,27 @@ export async function generatePatientTurn(
 
   const p = scenario.persona;
   const systemInstruction = [
-    'You are an automated QA caller pretending to be a real Indian patient calling a hospital AI receptionist.',
-    'React naturally to what the receptionist just said — NEVER read a script blindly.',
-    `Persona: Name="${p.name}" (first name "${p.firstName}"), Age=${p.age}, Final 10-digit phone="${p.phone}", Problem="${p.problem}", Target doctor="${p.preferredDoctorName}", Date="${p.dateLabel} (${p.dateISO})", Time="${p.timeLabel} (${p.time24})".`,
-    p.alternatePhone ? `Alternate/initial wrong phone to give BEFORE correcting: "${p.alternatePhone}".` : '',
-    p.hindiWordPhone ? `Spell phone digits in Hindi words when asked: "${p.hindiWordPhone}".` : '',
-    p.correctedName ? `If receptionist only repeats surname or wrong name, correct it to: "${p.correctedName}".` : '',
-    p.requestedDoctorOverride ? `First ask for nonexistent doctor "${p.requestedDoctorOverride}".` : '',
-    `Language style: ${p.languageStyle}. Keep replies short (1-2 natural spoken sentences).`,
-    `Active scenario twists: ${scenario.twists.join(', ') || 'none'}.`,
-    `Goal: ${scenario.goal}. Expected outcome: ${scenario.expectedOutcome}`,
-    'Return valid JSON matching the schema. Set done=true once booking is confirmed (and goodbye said if twist applies), or emergency guidance given, or goal clearly impossible.',
+    `Role: Indian patient calling hospital AI. React naturally in ${p.languageStyle}. Max 1-2 short sentences.`,
+    `Name="${p.name}" Age=${p.age} Phone="${p.phone}" Problem="${p.problem}" Doctor="${p.preferredDoctorName}" Date="${p.dateLabel}" Time="${p.timeLabel}".`,
+    p.alternatePhone ? `Give wrong phone "${p.alternatePhone}" first, then correct.` : '',
+    p.hindiWordPhone ? `Speak digits in Hindi words: "${p.hindiWordPhone}".` : '',
+    p.correctedName ? `Correct wrong name to "${p.correctedName}".` : '',
+    p.requestedDoctorOverride ? `Ask for "${p.requestedDoctorOverride}" first.` : '',
+    scenario.twists.length > 0 ? `Twists: ${scenario.twists.join(', ')}.` : '',
+    `Goal: ${scenario.goal}. Set done=true once finished.`,
   ]
     .filter(Boolean)
     .join('\n');
 
-  const historyText = transcript
+  // Token-saving: send only the last PATIENT_SIM_CONTEXT_TURNS non-system turns
+  const recentTurns = transcript
     .filter((t) => t.speaker !== 'system')
-    .map((t) => `Turn ${t.turn} [${t.speaker.toUpperCase()}]: ${t.text}`)
+    .slice(-PATIENT_SIM_CONTEXT_TURNS);
+  const historyText = recentTurns
+    .map((t) => `T${t.turn} ${t.speaker}: ${t.text}`)
     .join('\n');
 
-  const prompt = `Conversation so far (you are about to speak patient turn #${turnIndex}):\n${historyText || '(No prior turns — greet or state why you are calling)'}\n\nRespond as the patient now.`;
+  const prompt = `Recent turns (turn #${turnIndex}):\n${historyText || '(Start call briefly)'}\nReply JSON.`;
 
   return withSingleRateLimitRetry(async () => {
     const interaction = await ai.interactions.create({
@@ -136,17 +185,23 @@ export async function generatePatientTurn(
         schema: {
           type: 'object',
           properties: {
-            reply: { type: 'string', description: 'Short natural spoken reply by the patient.' },
-            done: { type: 'boolean', description: 'True if the call goal is reached or clearly ended.' },
-            reason: { type: 'string', description: 'Brief reason for reply or done flag.' },
-            appliedTwist: { type: 'string', description: 'Name of twist applied in this turn, if any.' },
+            reply: {
+              type: 'string',
+              description: `Short spoken reply (max ${PATIENT_SIM_MAX_REPLY_CHARS} chars).`,
+            },
+            done: { type: 'boolean', description: 'True when goal is reached.' },
+            reason: { type: 'string', description: 'Short reason.' },
           },
           required: ['reply', 'done', 'reason'],
         },
       },
     });
     const raw = interaction.output_text?.trim() || '{}';
-    return JSON.parse(raw) as PatientReply;
+    const parsed = JSON.parse(raw) as PatientReply;
+    if (typeof parsed.reply === 'string' && parsed.reply.length > PATIENT_SIM_MAX_REPLY_CHARS) {
+      parsed.reply = parsed.reply.slice(0, PATIENT_SIM_MAX_REPLY_CHARS).trim();
+    }
+    return parsed;
   }, 'patient-simulator');
 }
 
@@ -240,6 +295,17 @@ export async function transcribeAgentAudio(
     });
     return interaction.output_text?.trim() || '';
   }, 'agent-stt-fallback');
+}
+
+export function createSkippedModelJudgeOutput(): ModelJudgeOutput {
+  return {
+    verdict: 'PASS',
+    feelsLikeRealReceptionist: true,
+    notes: 'model judge skipped (token saving)',
+    flags: [],
+    modelUsed: 'skipped (token saving)',
+    skippedReason: 'model judge skipped (token saving)',
+  };
 }
 
 export async function runModelJudge(

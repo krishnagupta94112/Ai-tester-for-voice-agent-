@@ -147,6 +147,28 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                   </span>
                 </div>
               )}
+              {result.stoppedByOwner && (
+                <div className="text-amber-800 font-medium">
+                  Stopped by owner — partial transcript and captured fields preserved.
+                </div>
+              )}
+              {result.extractedFields && Object.values(result.extractedFields).some(Boolean) && (
+                <div>
+                  <span className="font-medium text-slate-800">Captured fields:</span>{' '}
+                  <span className="font-mono">
+                    {[
+                      result.extractedFields.name ? `name=${result.extractedFields.name}` : '',
+                      result.extractedFields.age ? `age=${result.extractedFields.age}` : '',
+                      result.extractedFields.phone ? `phone=${result.extractedFields.phone}` : '',
+                      result.extractedFields.doctor ? `doctor=${result.extractedFields.doctor}` : '',
+                      result.extractedFields.date ? `date=${result.extractedFields.date}` : '',
+                      result.extractedFields.time ? `time=${result.extractedFields.time}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
               {result.errorMessage && (
                 <div className="text-red-700 font-medium">Error: {result.errorMessage}</div>
               )}
@@ -287,6 +309,12 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                   · Feels real: {result.modelJudge.feelsLikeRealReceptionist ? 'yes' : 'no'}
                 </div>
                 <p className="text-slate-600">{result.modelJudge.notes}</p>
+                {result.modelJudge.skippedReason &&
+                  result.modelJudge.skippedReason !== result.modelJudge.notes && (
+                    <p className="text-slate-500 font-mono text-[11px]">
+                      Skip reason: {result.modelJudge.skippedReason}
+                    </p>
+                  )}
               </div>
             </section>
 

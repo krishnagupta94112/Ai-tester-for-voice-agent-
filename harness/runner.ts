@@ -5,8 +5,11 @@ import path from 'node:path';
 import { pruneOldCallAudio } from './audio';
 import {
   ALL_CATEGORIES,
+  DAILY_QUOTA_PAUSE_MS,
+  DEAD_AIR_THRESHOLD_MS,
   HARNESS_MODELS,
   INTER_CALL_PAUSE_MS,
+  MIN_PATIENT_TURN_GAP_MS,
   RATE_LIMIT_PAUSE_MS,
   resolveAllowedTarget,
   SMOKE_SCENARIO_IDS,
@@ -15,22 +18,35 @@ import {
 import {
   cleanTrackedTestRecordsLocal,
   getAllTimeTotals,
+  getRunById,
   getTrackedTestRecordCount,
   getTrackedTestRecords,
   insertRun,
   insertScenarioResult,
+  listResultsByRun,
+  loadPersistedRunnerState,
   recordTrackedTestAppointment,
+  savePersistedRunnerState,
   updateRun,
 } from './db';
-import { RateLimitQuotaError, runModelJudge } from './gemini';
+import {
+  createSkippedModelJudgeOutput,
+  RateLimitQuotaError,
+  runModelJudge,
+  setModelCallListener,
+} from './gemini';
 import { makeReportDirName, REPORTS_ROOT, writeRunReportFiles } from './reporter';
 import { runDeterministicRuleChecks } from './ruleJudge';
 import { buildRoundScenarios } from './scenarios';
+import { executeSipCall, type SipCallOutcome } from './sipClient';
 import type {
   BugRecord,
   LiveCallState,
+  ModelJudgeOutput,
+  PersistedRunnerState,
   RunMode,
   RunnerStateSnapshot,
+  RunnerStatus,
   RunSummary,
   ScenarioDefinition,
   ScenarioRunResult,
@@ -39,8 +55,7 @@ import type {
   TargetKey,
   TestCategory,
 } from './types';
-import { executeSipCall } from './sipClient';
-import { executeVoiceCall } from './voiceClient';
+import { executeVoiceCall, type VoiceCallOutcome } from './voiceClient';
 import { runWhatsAppSubTest } from './whatsappSim';
 
 export interface StartRunOptions {
@@ -52,25 +67,127 @@ export interface StartRunOptions {
   scenarioIds?: number[];
 }
 
+export interface HarnessRunnerDeps {
+  executeVoiceCallFn?: (
+    scenario: ScenarioDefinition,
+    targetKey: TargetKey,
+    options?: { onLiveUpdate?: (live: LiveCallState) => void; abortSignal?: AbortSignal }
+  ) => Promise<VoiceCallOutcome>;
+  executeSipCallFn?: (
+    scenario: ScenarioDefinition,
+    options?: {
+      iceMode?: SipIceMode;
+      onLiveUpdate?: (live: LiveCallState) => void;
+      abortSignal?: AbortSignal;
+    }
+  ) => Promise<SipCallOutcome>;
+  runModelJudgeFn?: (
+    scenario: ScenarioDefinition,
+    transcript: ScenarioRunResult['transcript'],
+    targetKey: TargetKey
+  ) => Promise<ModelJudgeOutput>;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  interCallPauseMs?: number;
+  minPatientTurnGapMs?: number;
+  rateLimitPauseMs?: number;
+  dailyQuotaPauseMs?: number;
+  nowFn?: () => number;
+  writeReportFilesFn?: (run: RunSummary, results: ScenarioRunResult[]) => string;
+}
+
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function shouldRunModelJudge(params: {
+  ruleChecksPassed: boolean;
+  midCallFlagsCount: number;
+  agentTurnCount: number;
+  hasErrorMessage: boolean;
+  maxGapMs: number;
+  stoppedByOwner: boolean;
+}): { shouldRun: boolean; reason: string } {
+  if (params.stoppedByOwner) {
+    return { shouldRun: false, reason: 'stopped by owner' };
+  }
+  if (!params.ruleChecksPassed) {
+    return { shouldRun: true, reason: 'rule check failed' };
+  }
+  if (params.midCallFlagsCount > 0) {
+    return { shouldRun: true, reason: 'mid-call flag raised' };
+  }
+  if (params.agentTurnCount === 0) {
+    return { shouldRun: true, reason: 'empty agent transcript' };
+  }
+  if (params.hasErrorMessage) {
+    return { shouldRun: true, reason: 'call returned error message' };
+  }
+  if (params.maxGapMs > DEAD_AIR_THRESHOLD_MS) {
+    return { shouldRun: true, reason: `max gap ${params.maxGapMs}ms exceeded ${DEAD_AIR_THRESHOLD_MS}ms` };
+  }
+  return { shouldRun: false, reason: 'model judge skipped (token saving)' };
+}
+
 export class HarnessRunner extends EventEmitter {
-  private status: RunnerStateSnapshot['status'] = 'idle';
+  private status: RunnerStatus = 'idle';
   private activeRun: RunSummary | null = null;
   private activeResults: ScenarioRunResult[] = [];
   private stopRequested = false;
+  private isContinuousOn = false;
   private targetKey: TargetKey = 'voice';
   private sipIceMode: SipIceMode = 'ice';
   private categories: TestCategory[] = [...ALL_CATEGORIES];
   private generatedPerRound = 20;
   private roundNumber = 0;
+  private nextScenarioIndex = 0;
   private currentScenarioCode: string | null = null;
   private currentScenarioTitle: string | null = null;
   private currentScenarioIndex = 0;
   private totalPlannedInRound = 0;
+  private modelCallsCount = 0;
   private pauseReason: string | null = null;
   private resumeAt: string | null = null;
   private lastError: string | null = null;
   private liveCall: LiveCallState | null = null;
   private runningPromise: Promise<RunSummary | null> | null = null;
+  private inFlight = false;
+  private stopAbortController: AbortController | null = null;
+
+  private readonly executeVoiceCallFn: NonNullable<HarnessRunnerDeps['executeVoiceCallFn']>;
+  private readonly executeSipCallFn: NonNullable<HarnessRunnerDeps['executeSipCallFn']>;
+  private readonly runModelJudgeFn: NonNullable<HarnessRunnerDeps['runModelJudgeFn']>;
+  private readonly sleepFn: NonNullable<HarnessRunnerDeps['sleepFn']>;
+  private readonly interCallPauseMs: number;
+  private readonly minPatientTurnGapMs: number;
+  private readonly rateLimitPauseMs: number;
+  private readonly dailyQuotaPauseMs: number;
+  private readonly nowFn: () => number;
+  private readonly writeReportFilesFn: NonNullable<HarnessRunnerDeps['writeReportFilesFn']>;
+
+  constructor(deps: HarnessRunnerDeps = {}) {
+    super();
+    this.executeVoiceCallFn = deps.executeVoiceCallFn ?? executeVoiceCall;
+    this.executeSipCallFn = deps.executeSipCallFn ?? executeSipCall;
+    this.runModelJudgeFn = deps.runModelJudgeFn ?? runModelJudge;
+    this.sleepFn = deps.sleepFn ?? abortableSleep;
+    this.interCallPauseMs = deps.interCallPauseMs ?? INTER_CALL_PAUSE_MS;
+    this.minPatientTurnGapMs = deps.minPatientTurnGapMs ?? MIN_PATIENT_TURN_GAP_MS;
+    this.rateLimitPauseMs = deps.rateLimitPauseMs ?? RATE_LIMIT_PAUSE_MS;
+    this.dailyQuotaPauseMs = deps.dailyQuotaPauseMs ?? DAILY_QUOTA_PAUSE_MS;
+    this.nowFn = deps.nowFn ?? (() => Date.now());
+    this.writeReportFilesFn = deps.writeReportFilesFn ?? writeRunReportFiles;
+  }
 
   public getSnapshot(): RunnerStateSnapshot {
     const allTime = getAllTimeTotals();
@@ -91,11 +208,16 @@ export class HarnessRunner extends EventEmitter {
       runPassed: this.activeRun?.passed ?? 0,
       runFailed: this.activeRun?.failed ?? 0,
       runErrored: this.activeRun?.errored ?? 0,
+      runStopped: this.activeRun?.stoppedCount ?? 0,
+      modelCallsCount: this.modelCallsCount,
+      interCallPauseMs: this.interCallPauseMs,
+      minPatientTurnGapMs: this.minPatientTurnGapMs,
+      isContinuousOn: this.isContinuousOn,
       allTimeTotal: allTime.total,
       allTimePassed: allTime.passed,
       allTimeFailed: allTime.failed,
       startedAt: this.activeRun?.startedAt ?? null,
-      elapsedMs: this.activeRun ? Date.now() - startedMs : 0,
+      elapsedMs: this.activeRun ? Math.max(0, this.nowFn() - startedMs) : 0,
       pauseReason: this.pauseReason,
       resumeAt: this.resumeAt,
       trackedTestRecordCount: getTrackedTestRecordCount(),
@@ -105,14 +227,129 @@ export class HarnessRunner extends EventEmitter {
     };
   }
 
+  private persistState(): void {
+    const persisted: PersistedRunnerState = {
+      isOn: this.isContinuousOn,
+      runId: this.activeRun?.runId ?? null,
+      targetKey: this.targetKey,
+      sipIceMode: this.sipIceMode,
+      categories: [...this.categories],
+      generatedPerRound: this.generatedPerRound,
+      roundNumber: this.roundNumber,
+      nextScenarioIndex: this.nextScenarioIndex,
+      modelCallsCount: this.modelCallsCount,
+      status: this.status,
+      resumeAt: this.resumeAt,
+      pauseReason: this.pauseReason,
+      updatedAt: new Date(this.nowFn()).toISOString(),
+    };
+    savePersistedRunnerState(persisted);
+  }
+
   private broadcastState(): void {
     this.emit('state', this.getSnapshot());
   }
 
+  public hydrateFromPersistedState(): void {
+    const saved = loadPersistedRunnerState();
+    if (!saved) return;
+    this.targetKey = saved.targetKey;
+    this.sipIceMode = saved.sipIceMode;
+    this.categories = saved.categories.length > 0 ? saved.categories : [...ALL_CATEGORIES];
+    this.generatedPerRound = saved.generatedPerRound;
+    this.roundNumber = saved.roundNumber;
+    this.nextScenarioIndex = saved.nextScenarioIndex;
+    this.modelCallsCount = saved.modelCallsCount;
+    this.isContinuousOn = saved.isOn;
+    this.pauseReason = saved.pauseReason;
+    this.resumeAt = saved.resumeAt;
+    this.status = saved.isOn ? saved.status : saved.status === 'idle' ? 'idle' : 'stopped';
+  }
+
+  /**
+   * Called on server startup: if continuous mode was left ON before a crash or restart,
+   * automatically resume from the next unsaved scenario in the saved round.
+   */
+  public resumeIfWasOn(): { resumed: boolean; runId: string | null } {
+    if (this.inFlight) {
+      return { resumed: false, runId: this.activeRun?.runId ?? null };
+    }
+    const saved = loadPersistedRunnerState();
+    if (!saved || !saved.isOn) {
+      this.hydrateFromPersistedState();
+      return { resumed: false, runId: null };
+    }
+
+    this.targetKey = saved.targetKey;
+    this.sipIceMode = saved.sipIceMode;
+    this.categories = saved.categories.length > 0 ? saved.categories : [...ALL_CATEGORIES];
+    this.generatedPerRound = saved.generatedPerRound;
+    this.roundNumber = Math.max(1, saved.roundNumber || 1);
+    this.nextScenarioIndex = Math.max(0, saved.nextScenarioIndex || 0);
+    this.modelCallsCount = saved.modelCallsCount || 0;
+    this.isContinuousOn = true;
+    this.stopRequested = false;
+    this.pauseReason = saved.pauseReason;
+    this.resumeAt = saved.resumeAt;
+
+    let run = saved.runId ? getRunById(saved.runId) : null;
+    if (run) {
+      run.status = 'running';
+      run.modelCallsCount = this.modelCallsCount;
+      this.activeResults = listResultsByRun(run.runId);
+      updateRun(run);
+    } else {
+      run = this.createRunRecord(
+        'continuous',
+        this.targetKey,
+        this.sipIceMode,
+        this.categories,
+        this.generatedPerRound
+      );
+      run.modelCallsCount = this.modelCallsCount;
+      insertRun(run);
+      this.activeResults = [];
+    }
+
+    this.activeRun = run;
+    this.status = 'running';
+    this.stopAbortController = new AbortController();
+    this.persistState();
+    this.broadcastState();
+
+    this.inFlight = true;
+    const resumeOptions: StartRunOptions = {
+      mode: 'continuous',
+      targetKey: this.targetKey,
+      sipIceMode: this.sipIceMode,
+      categories: [...this.categories],
+      generatedPerRound: this.generatedPerRound,
+    };
+    this.runningPromise = this.executeLoop(run, resumeOptions, {
+      startRound: this.roundNumber,
+      startIndex: this.nextScenarioIndex,
+      waitBeforeResume: Boolean(saved.resumeAt && new Date(saved.resumeAt).getTime() > this.nowFn()),
+    }).finally(() => {
+      this.inFlight = false;
+      this.runningPromise = null;
+    });
+
+    return { resumed: true, runId: run.runId };
+  }
+
   public requestStop(): RunnerStateSnapshot {
+    this.isContinuousOn = false;
     if (this.status === 'running' || this.status === 'paused-quota') {
       this.stopRequested = true;
       this.status = 'stopping';
+      this.pauseReason = null;
+      this.resumeAt = null;
+      this.persistState();
+      this.stopAbortController?.abort();
+      this.broadcastState();
+    } else {
+      this.status = 'stopped';
+      this.persistState();
       this.broadcastState();
     }
     return this.getSnapshot();
@@ -125,33 +362,15 @@ export class HarnessRunner extends EventEmitter {
     return this.activeRun;
   }
 
-  public start(options: StartRunOptions): { runId: string; snapshot: RunnerStateSnapshot } {
-    if (this.status === 'running' || this.status === 'stopping' || this.status === 'paused-quota') {
-      throw new Error('A test run is already active. Wait for it to finish or click Stop now.');
-    }
-
-    const targetKey = options.targetKey ?? this.targetKey;
-    const sipIceMode: SipIceMode = options.sipIceMode === 'plain' ? 'plain' : 'ice';
+  private createRunRecord(
+    mode: RunMode,
+    targetKey: TargetKey,
+    sipIceMode: SipIceMode,
+    categories: TestCategory[],
+    generatedPerRound: number
+  ): RunSummary {
     const targetCfg = resolveAllowedTarget(targetKey, { exotelSimulationMode: true });
-    const categories =
-      options.categories && options.categories.length > 0 ? options.categories : [...ALL_CATEGORIES];
-    const generatedPerRound =
-      options.mode === 'smoke' || options.mode === 'scenarios'
-        ? 0
-        : Math.max(0, Math.min(options.generatedPerRound ?? this.generatedPerRound, 100));
-
-    this.targetKey = targetKey;
-    this.sipIceMode = sipIceMode;
-    this.categories = categories;
-    this.generatedPerRound = generatedPerRound;
-    this.stopRequested = false;
-    this.pauseReason = null;
-    this.resumeAt = null;
-    this.lastError = null;
-    this.roundNumber = 0;
-    this.activeResults = [];
-
-    const runId = `run-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
+    const runId = `run-${new Date(this.nowFn()).toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
       .randomBytes(3)
       .toString('hex')}`;
 
@@ -171,44 +390,127 @@ export class HarnessRunner extends EventEmitter {
       );
     }
 
-    const run: RunSummary = {
+    return {
       runId,
-      mode: options.mode,
+      mode,
       targetKey,
       targetUrl: targetCfg.url,
       sipIceMode: targetKey === 'sip' ? sipIceMode : undefined,
-      categories,
+      categories: [...categories],
       generatedPerRound,
       roundsCompleted: 0,
       totalScenarios: 0,
       passed: 0,
       failed: 0,
       errored: 0,
+      stoppedCount: 0,
+      modelCallsCount: 0,
       status: 'running',
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(this.nowFn()).toISOString(),
       durationMs: 0,
       modelsUsed: { ...HARNESS_MODELS },
       limitations,
     };
+  }
+
+  public start(options: StartRunOptions): { runId: string; snapshot: RunnerStateSnapshot } {
+    if (this.inFlight || this.status === 'running' || this.status === 'stopping' || this.status === 'paused-quota') {
+      throw new Error('A test run is already active. Wait for it to finish or click Stop.');
+    }
+
+    const targetKey = options.targetKey ?? this.targetKey;
+    const sipIceMode: SipIceMode = options.sipIceMode === 'plain' ? 'plain' : 'ice';
+    resolveAllowedTarget(targetKey, { exotelSimulationMode: true });
+    const categories =
+      options.categories && options.categories.length > 0 ? options.categories : [...ALL_CATEGORIES];
+    const generatedPerRound =
+      options.mode === 'smoke' || options.mode === 'scenarios'
+        ? 0
+        : Math.max(0, Math.min(options.generatedPerRound ?? this.generatedPerRound, 100));
+
+    this.targetKey = targetKey;
+    this.sipIceMode = sipIceMode;
+    this.categories = categories;
+    this.generatedPerRound = generatedPerRound;
+    this.stopRequested = false;
+    this.isContinuousOn = options.mode === 'continuous';
+    this.pauseReason = null;
+    this.resumeAt = null;
+    this.lastError = null;
+    this.roundNumber = 0;
+    this.nextScenarioIndex = 0;
+    this.modelCallsCount = 0;
+    this.activeResults = [];
+    this.stopAbortController = new AbortController();
+
+    const run = this.createRunRecord(
+      options.mode,
+      targetKey,
+      sipIceMode,
+      categories,
+      generatedPerRound
+    );
 
     this.activeRun = run;
     this.status = 'running';
     pruneOldCallAudio(REPORTS_ROOT);
     insertRun(run);
+    this.persistState();
     this.broadcastState();
 
-    this.runningPromise = this.executeLoop(run, options).finally(() => {
+    this.inFlight = true;
+    this.runningPromise = this.executeLoop(run, options, {
+      startRound: 1,
+      startIndex: 0,
+      waitBeforeResume: false,
+    }).finally(() => {
+      this.inFlight = false;
       this.runningPromise = null;
     });
 
-    return { runId, snapshot: this.getSnapshot() };
+    return { runId: run.runId, snapshot: this.getSnapshot() };
   }
 
-  private async executeLoop(run: RunSummary, options: StartRunOptions): Promise<RunSummary> {
-    const startMs = Date.now();
+  private async executeLoop(
+    run: RunSummary,
+    options: StartRunOptions,
+    resume: { startRound: number; startIndex: number; waitBeforeResume: boolean }
+  ): Promise<RunSummary> {
+    const startMs = this.nowFn();
+    const abortSignal = this.stopAbortController?.signal;
+    const retriedQuotaKeys = new Set<string>();
+
+    const onModelCall = () => {
+      this.modelCallsCount += 1;
+      run.modelCallsCount = this.modelCallsCount;
+    };
+    setModelCallListener(onModelCall);
+
     try {
+      if (resume.waitBeforeResume && this.resumeAt) {
+        const remainingMs = new Date(this.resumeAt).getTime() - this.nowFn();
+        if (remainingMs > 0) {
+          this.status = 'paused-quota';
+          this.persistState();
+          this.broadcastState();
+          await this.sleepFn(remainingMs, abortSignal);
+        }
+        this.pauseReason = null;
+        this.resumeAt = null;
+        if (!this.stopRequested) {
+          this.status = 'running';
+          run.status = 'running';
+          updateRun(run);
+          this.persistState();
+          this.broadcastState();
+        }
+      }
+
+      let currentRound = Math.max(1, resume.startRound);
+      let firstRound = true;
+
       while (!this.stopRequested) {
-        this.roundNumber += 1;
+        this.roundNumber = currentRound;
         const scenarioIds =
           options.mode === 'smoke'
             ? SMOKE_SCENARIO_IDS
@@ -224,7 +526,11 @@ export class HarnessRunner extends EventEmitter {
         });
 
         this.totalPlannedInRound = roundScenarios.length;
-        this.currentScenarioIndex = 0;
+        const startIdx = firstRound ? Math.min(Math.max(0, resume.startIndex), roundScenarios.length) : 0;
+        firstRound = false;
+        this.currentScenarioIndex = startIdx;
+        this.nextScenarioIndex = startIdx;
+        this.persistState();
         this.broadcastState();
 
         if (roundScenarios.length === 0) {
@@ -232,50 +538,86 @@ export class HarnessRunner extends EventEmitter {
           break;
         }
 
-        for (let idx = 0; idx < roundScenarios.length; idx += 1) {
+        for (let idx = startIdx; idx < roundScenarios.length; idx += 1) {
           if (this.stopRequested) break;
           const scenario = roundScenarios[idx];
           this.currentScenarioIndex = idx + 1;
+          this.nextScenarioIndex = idx;
           this.currentScenarioCode = scenario.code;
           this.currentScenarioTitle = scenario.title;
+          this.persistState();
           this.broadcastState();
 
+          const retryKey = `${this.roundNumber}:${scenario.code}`;
+          let advanceIndex = true;
+
           try {
-            const result = await this.executeSingleScenario(run, scenario, this.roundNumber);
-            this.recordResult(run, result);
+            const result = await this.executeSingleScenario(
+              run,
+              scenario,
+              this.roundNumber,
+              abortSignal
+            );
+            this.recordResult(run, result, idx + 1);
+            retriedQuotaKeys.delete(retryKey);
           } catch (err) {
             if (err instanceof RateLimitQuotaError) {
               if (options.mode === 'continuous') {
-                await this.pauseForQuota(run, err.message);
-                if (!this.stopRequested) {
-                  // Retry once after cooldown
+                const alreadyRetried = retriedQuotaKeys.has(retryKey);
+                const waitMs =
+                  err.isDailyQuota
+                    ? this.dailyQuotaPauseMs
+                    : this.rateLimitPauseMs;
+                await this.pauseForQuota(run, err.message, waitMs, abortSignal);
+                if (!this.stopRequested && !alreadyRetried) {
+                  // Retry the interrupted scenario once before moving on or pausing again
+                  retriedQuotaKeys.add(retryKey);
                   idx -= 1;
+                  advanceIndex = false;
+                } else if (!this.stopRequested) {
+                  // Second consecutive 429 on this scenario: save honest error and keep runner healthy
+                  const errResult = this.buildErrorResult(run, scenario, this.roundNumber, err);
+                  this.recordResult(run, errResult, idx + 1);
                 }
                 continue;
               } else {
-                // Non-continuous: stop batch cleanly and produce partial report
+                const waitMs = err.isDailyQuota ? this.dailyQuotaPauseMs : this.rateLimitPauseMs;
                 this.pauseReason = err.message;
-                this.resumeAt = new Date(Date.now() + RATE_LIMIT_PAUSE_MS).toISOString();
+                this.resumeAt = new Date(this.nowFn() + waitMs).toISOString();
                 run.status = 'paused-quota';
                 run.limitations.push(`Stopped early due to rate limit: ${err.message}`);
                 this.stopRequested = true;
+                this.isContinuousOn = false;
+                this.persistState();
                 break;
               }
             }
             // Isolate crashed scenario and continue to next
             const errResult = this.buildErrorResult(run, scenario, this.roundNumber, err);
-            this.recordResult(run, errResult);
+            this.recordResult(run, errResult, idx + 1);
           }
 
-          if (!this.stopRequested && idx < roundScenarios.length - 1) {
-            await new Promise((r) => setTimeout(r, INTER_CALL_PAUSE_MS));
+          if (this.stopRequested) {
+            break;
+          }
+
+          const hasMoreInRound = idx < roundScenarios.length - 1;
+          const willLoopNextRound = options.mode === 'continuous';
+          if (advanceIndex && (hasMoreInRound || willLoopNextRound) && this.interCallPauseMs > 0) {
+            await this.sleepFn(this.interCallPauseMs, abortSignal);
           }
         }
 
-        run.roundsCompleted = this.roundNumber;
-        run.durationMs = Date.now() - startMs;
-        run.reportDir = writeRunReportFiles(run, this.activeResults);
+        if (!this.stopRequested) {
+          run.roundsCompleted = this.roundNumber;
+          this.nextScenarioIndex = 0;
+          currentRound += 1;
+        }
+        run.durationMs = Math.max(0, this.nowFn() - startMs);
+        run.modelCallsCount = this.modelCallsCount;
+        run.reportDir = this.writeReportFilesFn(run, this.activeResults);
         updateRun(run);
+        this.persistState();
 
         if (options.mode !== 'continuous' || this.stopRequested) {
           break;
@@ -289,16 +631,26 @@ export class HarnessRunner extends EventEmitter {
       this.lastError = fatal instanceof Error ? fatal.message : String(fatal);
       run.status = 'failed';
     } finally {
-      run.finishedAt = new Date().toISOString();
-      run.durationMs = Date.now() - startMs;
-      run.reportDir = writeRunReportFiles(run, this.activeResults);
+      setModelCallListener(null);
+      run.finishedAt = new Date(this.nowFn()).toISOString();
+      run.durationMs = Math.max(0, this.nowFn() - startMs);
+      run.modelCallsCount = this.modelCallsCount;
+      run.reportDir = this.writeReportFilesFn(run, this.activeResults);
       updateRun(run);
 
-      this.status = 'idle';
+      const wasPausedQuota = run.status === 'paused-quota';
+      this.isContinuousOn = false;
+      this.status = this.stopRequested
+        ? 'stopped'
+        : wasPausedQuota
+          ? 'paused-quota'
+          : 'idle';
       this.currentScenarioCode = null;
       this.currentScenarioTitle = null;
       this.liveCall = null;
       this.stopRequested = false;
+      this.stopAbortController = null;
+      this.persistState();
       this.broadcastState();
       this.emit('run-finished', run);
     }
@@ -306,18 +658,23 @@ export class HarnessRunner extends EventEmitter {
     return run;
   }
 
-  private async pauseForQuota(run: RunSummary, message: string): Promise<void> {
+  private async pauseForQuota(
+    run: RunSummary,
+    message: string,
+    waitMs: number,
+    signal?: AbortSignal
+  ): Promise<void> {
     this.status = 'paused-quota';
     this.pauseReason = message;
-    const resumeTime = Date.now() + RATE_LIMIT_PAUSE_MS;
+    const resumeTime = this.nowFn() + waitMs;
     this.resumeAt = new Date(resumeTime).toISOString();
     run.status = 'paused-quota';
+    run.modelCallsCount = this.modelCallsCount;
     updateRun(run);
+    this.persistState();
     this.broadcastState();
 
-    while (!this.stopRequested && Date.now() < resumeTime) {
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+    await this.sleepFn(waitMs, signal);
 
     this.pauseReason = null;
     this.resumeAt = null;
@@ -325,19 +682,24 @@ export class HarnessRunner extends EventEmitter {
       this.status = 'running';
       run.status = 'running';
       updateRun(run);
+      this.persistState();
       this.broadcastState();
     }
   }
 
-  private recordResult(run: RunSummary, result: ScenarioRunResult): void {
+  private recordResult(run: RunSummary, result: ScenarioRunResult, nextIdx: number): void {
     result.id = insertScenarioResult(result);
     this.activeResults.push(result);
     run.totalScenarios += 1;
     if (result.status === 'PASS') run.passed += 1;
     else if (result.status === 'FAIL') run.failed += 1;
+    else if (result.status === 'STOPPED') run.stoppedCount = (run.stoppedCount ?? 0) + 1;
     else run.errored += 1;
-    run.durationMs = Date.now() - new Date(run.startedAt).getTime();
+    run.modelCallsCount = this.modelCallsCount;
+    run.durationMs = Math.max(0, this.nowFn() - new Date(run.startedAt).getTime());
     updateRun(run);
+    this.nextScenarioIndex = nextIdx;
+    this.persistState();
     this.emit('result', result);
     this.broadcastState();
   }
@@ -348,7 +710,7 @@ export class HarnessRunner extends EventEmitter {
     roundNumber: number,
     err: unknown
   ): ScenarioRunResult {
-    const now = new Date().toISOString();
+    const now = new Date(this.nowFn()).toISOString();
     const message = err instanceof Error ? err.message : String(err);
     const bug: BugRecord = {
       runId: run.runId,
@@ -412,10 +774,11 @@ export class HarnessRunner extends EventEmitter {
   private async executeSingleScenario(
     run: RunSummary,
     scenario: ScenarioDefinition,
-    roundNumber: number
+    roundNumber: number,
+    abortSignal?: AbortSignal
   ): Promise<ScenarioRunResult> {
-    const startedAt = new Date().toISOString();
-    const startMs = Date.now();
+    const startedAt = new Date(this.nowFn()).toISOString();
+    const startMs = this.nowFn();
     const bugs: BugRecord[] = [];
 
     // WhatsApp lifecycle suite (S15–S21) runs against isolated mocked-whatsapp-db
@@ -431,7 +794,7 @@ export class HarnessRunner extends EventEmitter {
         extraState: waOutcome.extraState,
       });
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       for (const rc of ruleChecks) {
         if (!rc.passed) {
           bugs.push({
@@ -452,6 +815,7 @@ export class HarnessRunner extends EventEmitter {
         }
       }
 
+      const stoppedByOwner = Boolean(abortSignal?.aborted);
       const passed = ruleChecks.every((r) => r.passed);
       return {
         runId: run.runId,
@@ -463,11 +827,13 @@ export class HarnessRunner extends EventEmitter {
         isGenerated: scenario.isGenerated,
         targetKey: run.targetKey,
         targetUrl: run.targetUrl,
-        status: passed ? 'PASS' : 'FAIL',
-        durationMs: Date.now() - startMs,
+        status: stoppedByOwner ? 'STOPPED' : passed ? 'PASS' : 'FAIL',
+        stoppedByOwner,
+        durationMs: Math.max(0, this.nowFn() - startMs),
         transportMode: 'mocked-whatsapp-db',
-        transcriptSourceNote:
-          'Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).',
+        transcriptSourceNote: stoppedByOwner
+          ? 'stopped by owner — partial result saved.'
+          : 'Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).',
         transcript: waOutcome.transcript,
         ruleChecks,
         modelJudge: {
@@ -496,16 +862,19 @@ export class HarnessRunner extends EventEmitter {
     };
     const callOutcome =
       run.targetKey === 'sip'
-        ? await executeSipCall(scenario, {
+        ? await this.executeSipCallFn(scenario, {
             iceMode: run.sipIceMode ?? 'ice',
             onLiveUpdate,
+            abortSignal,
           })
-        : await executeVoiceCall(scenario, run.targetKey, {
+        : await this.executeVoiceCallFn(scenario, run.targetKey, {
             onLiveUpdate,
+            abortSignal,
           });
     const sipTelemetry: SipCallTelemetry | undefined =
       'sipTelemetry' in callOutcome ? callOutcome.sipTelemetry : undefined;
     const exotelEvents = 'exotelEvents' in callOutcome ? callOutcome.exotelEvents : undefined;
+    const stoppedByOwner = Boolean(callOutcome.stoppedByOwner || abortSignal?.aborted);
 
     const createdIds: string[] = [];
     if (callOutcome.savedAppointment?.appointmentId) {
@@ -532,7 +901,55 @@ export class HarnessRunner extends EventEmitter {
       audioRelativePath = path.join(folderName, 'audio', fileName);
     }
 
-    const now = new Date().toISOString();
+    const now = new Date(this.nowFn()).toISOString();
+
+    if (stoppedByOwner) {
+      return {
+        runId: run.runId,
+        roundNumber,
+        scenarioId: scenario.id,
+        scenarioCode: scenario.code,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        isGenerated: scenario.isGenerated,
+        targetKey: run.targetKey,
+        targetLabel:
+          run.targetKey === 'sip'
+            ? `${TARGET_DISPLAY_LABELS.sip} (${(run.sipIceMode ?? 'ice') === 'ice' ? 'ICE' : 'plain'})`
+            : TARGET_DISPLAY_LABELS[run.targetKey],
+        targetUrl: run.targetUrl,
+        status: 'STOPPED',
+        stoppedByOwner: true,
+        durationMs: Math.max(0, this.nowFn() - startMs),
+        transportMode: callOutcome.transportMode,
+        transcriptSourceNote: `stopped by owner — ${callOutcome.transcriptSourceNote}`,
+        transcript: callOutcome.transcript,
+        ruleChecks: [],
+        modelJudge: {
+          verdict: 'PASS',
+          feelsLikeRealReceptionist: true,
+          notes: 'stopped by owner — model judge skipped',
+          flags: [],
+          modelUsed: 'skipped (stopped by owner)',
+          skippedReason: 'stopped by owner',
+        },
+        savedAppointment: callOutcome.savedAppointment,
+        createdAppointmentIds: createdIds,
+        whatsappLogs: callOutcome.whatsappLogs,
+        emergencyDetected: callOutcome.emergencyDetected,
+        maxGapMs: callOutcome.maxGapMs,
+        hangupLatencyMs: callOutcome.hangupLatencyMs,
+        errorMessage: callOutcome.errorMessage,
+        audioRelativePath,
+        exotelEvents,
+        sipTelemetry,
+        midCallFlags: callOutcome.midCallFlags,
+        extractedFields: callOutcome.extractedFields,
+        bugs: [],
+        startedAt,
+        finishedAt: now,
+      };
+    }
 
     if (callOutcome.transportMode === 'unreachable') {
       bugs.push({
@@ -562,7 +979,7 @@ export class HarnessRunner extends EventEmitter {
         targetKey: run.targetKey,
         targetUrl: run.targetUrl,
         status: 'ERROR',
-        durationMs: Date.now() - startMs,
+        durationMs: Math.max(0, this.nowFn() - startMs),
         transportMode: 'unreachable',
         transcriptSourceNote: callOutcome.transcriptSourceNote,
         transcript: callOutcome.transcript,
@@ -582,6 +999,7 @@ export class HarnessRunner extends EventEmitter {
         maxGapMs: 0,
         errorMessage: callOutcome.errorMessage,
         sipTelemetry,
+        extractedFields: callOutcome.extractedFields,
         bugs,
         startedAt,
         finishedAt: now,
@@ -619,7 +1037,20 @@ export class HarnessRunner extends EventEmitter {
       }
     }
 
-    const modelJudge = await runModelJudge(scenario, callOutcome.transcript, run.targetKey);
+    // Token-saving gate: run model judge ONLY when rule checks fail or call looks suspicious
+    const judgeDecision = shouldRunModelJudge({
+      ruleChecksPassed: ruleChecks.every((r) => r.passed),
+      midCallFlagsCount: callOutcome.midCallFlags?.length ?? 0,
+      agentTurnCount: callOutcome.transcript.filter((t) => t.speaker === 'agent').length,
+      hasErrorMessage: Boolean(callOutcome.errorMessage),
+      maxGapMs: callOutcome.maxGapMs,
+      stoppedByOwner: false,
+    });
+
+    const modelJudge = judgeDecision.shouldRun
+      ? await this.runModelJudgeFn(scenario, callOutcome.transcript, run.targetKey)
+      : createSkippedModelJudgeOutput();
+
     for (const f of modelJudge.flags) {
       bugs.push({
         runId: run.runId,
@@ -655,7 +1086,7 @@ export class HarnessRunner extends EventEmitter {
           : TARGET_DISPLAY_LABELS[run.targetKey],
       targetUrl: run.targetUrl,
       status: allPassed ? 'PASS' : 'FAIL',
-      durationMs: Date.now() - startMs,
+      durationMs: Math.max(0, this.nowFn() - startMs),
       transportMode: callOutcome.transportMode,
       transcriptSourceNote: callOutcome.transcriptSourceNote,
       transcript: callOutcome.transcript,
@@ -672,6 +1103,8 @@ export class HarnessRunner extends EventEmitter {
       exotelEvents,
       sipTelemetry,
       midCallFlags: callOutcome.midCallFlags,
+      extractedFields: callOutcome.extractedFields,
+      stoppedByOwner: false,
       bugs,
       startedAt,
       finishedAt: now,

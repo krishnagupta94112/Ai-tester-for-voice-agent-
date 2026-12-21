@@ -266,7 +266,11 @@ export const DEAD_AIR_THRESHOLD_MS = 3000;
 export const POST_BOOKING_HANGUP_LIMIT_MS = 2500;
 export const SILENCE_CLOSE_TARGET_MS = 32000;
 export const RATE_LIMIT_PAUSE_MS = 65 * 1000;
-export const INTER_CALL_PAUSE_MS = 1200;
+export const DAILY_QUOTA_PAUSE_MS = 60 * 60 * 1000;
+export const INTER_CALL_PAUSE_MS = 45 * 1000;
+export const MIN_PATIENT_TURN_GAP_MS = 4 * 1000;
+export const PATIENT_SIM_CONTEXT_TURNS = 6;
+export const PATIENT_SIM_MAX_REPLY_CHARS = 220;
 
 export const PROHIBITED_REVIEW_WORDS = [
   'discount',
