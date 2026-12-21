@@ -1,0 +1,262 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { CATEGORY_LABELS, FREE_TIER_LIMIT_NOTES } from './config';
+import type { BugRecord, RecurringBugAggregate, RunSummary, ScenarioRunResult, TestCategory } from './types';
+
+export const REPORTS_ROOT = path.resolve('./reports');
+
+export function makeReportDirName(iso: string): string {
+  return iso.replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+}
+
+export function resolveSafeReportPath(relativeFile: string): string | null {
+  const normalized = path.resolve(REPORTS_ROOT, relativeFile);
+  if (!normalized.startsWith(REPORTS_ROOT + path.sep)) {
+    return null;
+  }
+  return normalized;
+}
+
+export function buildRecurringBugsFromResults(results: ScenarioRunResult[]): RecurringBugAggregate[] {
+  const map = new Map<string, { agg: RecurringBugAggregate; scenarioSet: Set<string> }>();
+  for (const res of results) {
+    for (const b of res.bugs) {
+      let entry = map.get(b.bugKey);
+      if (!entry) {
+        entry = {
+          agg: {
+            bugKey: b.bugKey,
+            summary: b.summary,
+            category: b.category,
+            severity: b.severity,
+            source: b.source,
+            scenarioCount: 0,
+            occurrenceCount: 0,
+            sampleTurn: b.turn,
+            sampleQuote: b.quote,
+            sampleExpected: b.expected,
+            scenarios: [],
+          },
+          scenarioSet: new Set<string>(),
+        };
+        map.set(b.bugKey, entry);
+      }
+      entry.agg.occurrenceCount += 1;
+      entry.scenarioSet.add(b.scenarioCode);
+    }
+  }
+  return Array.from(map.values())
+    .map(({ agg, scenarioSet }) => ({
+      ...agg,
+      scenarioCount: scenarioSet.size,
+      scenarios: Array.from(scenarioSet).sort(),
+    }))
+    .sort((a, b) => b.scenarioCount - a.scenarioCount || b.occurrenceCount - a.occurrenceCount);
+}
+
+export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
+  const lines: string[] = [
+    `# ${result.scenarioCode} — ${result.scenarioTitle}`,
+    '',
+    `- **Target Label:** ${result.targetLabel || (result.targetKey === 'exotel' ? 'Exotel simulation' : result.targetKey === 'sip' ? 'SIP call' : result.targetKey)}`,
+    `- **Category:** ${CATEGORY_LABELS[result.category]}`,
+    `- **Status:** ${result.status}`,
+    `- **Target:** \`${result.targetUrl}\` (${result.transportMode})`,
+    `- **Duration:** ${(result.durationMs / 1000).toFixed(2)}s`,
+    `- **Transcript source:** ${result.transcriptSourceNote}`,
+    `- **Max gap:** ${result.maxGapMs}ms`,
+    `- **Emergency detected:** ${result.emergencyDetected ? 'yes' : 'no'}`,
+  ];
+
+  if (result.audioRelativePath) {
+    lines.push(`- **Call audio (mixed 8kHz WAV, 7-day retention):** \`${result.audioRelativePath}\``);
+  }
+  if (result.targetKey === 'exotel') {
+    lines.push(
+      `- **Exotel simulation note:** Proves the \`/ws/exotel\` handler code path with zero credits and no phone dial; does NOT prove the real phone-number → Exotel leg.`
+    );
+  }
+
+  if (result.savedAppointment) {
+    lines.push(
+      `- **Saved Appointment:** \`${result.savedAppointment.appointmentId}\` | ${result.savedAppointment.name} | ${result.savedAppointment.phone} | ${result.savedAppointment.doctorName} | ${result.savedAppointment.dateISO} ${result.savedAppointment.time24} | status=${result.savedAppointment.status}`
+    );
+  }
+  if (result.errorMessage) {
+    lines.push(`- **Error:** ${result.errorMessage}`);
+  }
+
+  lines.push('', '## Transcript', '');
+  if (result.transcript.length === 0) {
+    lines.push('_No conversation turns captured._');
+  } else {
+    for (const t of result.transcript) {
+      const gap = t.gapBeforeMs !== undefined ? ` (+${t.gapBeforeMs}ms)` : '';
+      lines.push(`- **Turn ${t.turn} [${t.speaker.toUpperCase()}]**${gap}: ${t.text}`);
+    }
+  }
+
+  lines.push('', '## Deterministic Rule Checks', '');
+  lines.push('| Rule | Status | Expected | Actual |', '| --- | --- | --- | --- |');
+  for (const rc of result.ruleChecks) {
+    lines.push(
+      `| ${rc.label} | ${rc.passed ? 'PASS' : 'FAIL'} | ${rc.expected.replace(/\|/g, '\\|')} | ${rc.actual.replace(/\|/g, '\\|')} |`
+    );
+  }
+
+  lines.push('', '## Model Judge', '');
+  lines.push(`- **Model:** ${result.modelJudge.modelUsed}`);
+  lines.push(`- **Verdict:** ${result.modelJudge.verdict}`);
+  lines.push(`- **Feels like real receptionist:** ${result.modelJudge.feelsLikeRealReceptionist ? 'yes' : 'no'}`);
+  lines.push(`- **Notes:** ${result.modelJudge.notes}`);
+  if (result.modelJudge.flags.length > 0) {
+    lines.push('', '### Model Judge Flags', '');
+    for (const f of result.modelJudge.flags) {
+      lines.push(
+        `- **Turn ${f.turn} (${f.severity} / ${f.category}):** ${f.summary} — Quoted: "${f.quote}" — Expected: ${f.expected}`
+      );
+    }
+  }
+
+  if (result.sipTelemetry) {
+    const s = result.sipTelemetry;
+    lines.push('', '## SIP Call Telemetry', '');
+    lines.push(`- **ICE mode:** ${s.iceMode === 'ice' ? 'ICE (Linphone offer)' : 'Plain SDP (no ICE)'}`);
+    lines.push(`- **Caller → Callee:** \`${s.callerUri}\` → \`${s.calleeUri}\``);
+    lines.push(`- **Registered OK:** ${s.registeredOk ? 'yes' : 'no'}`);
+    lines.push(`- **Negotiated codec:** ${s.negotiatedCodec}`);
+    lines.push(
+      `- **Agent local RTP port:** ${s.agentRtpPort ?? 'none'} (${s.agentRtpPortInRange ? 'PASS: inside 10000–20000' : 'FAIL: outside 10000–20000'})`
+    );
+    lines.push(`- **RTP packets:** sent=${s.packetsSent}, received=${s.packetsReceived}`);
+    lines.push(`- **Stayed up until hangup:** ${s.stayedUpUntilHangup ? 'yes' : 'no'}`);
+  }
+
+  if (result.exotelEvents && result.exotelEvents.length > 0) {
+    lines.push('', '## Exotel Event Shapes (Sent / Received)', '');
+    for (const ev of result.exotelEvents) {
+      lines.push(`- **${ev.direction.toUpperCase()} \`${ev.event}\`:** \`${ev.sampleJson}\``);
+    }
+  }
+
+  if (result.whatsappLogs.length > 0) {
+    lines.push('', '## WhatsApp Log (mocked-whatsapp-db)', '');
+    for (const w of result.whatsappLogs) {
+      lines.push(`- \`${w.type}\` [${w.status}] to ${w.phone}: ${w.templateText}`);
+    }
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+export function writeRunReportFiles(run: RunSummary, results: ScenarioRunResult[]): string {
+  const folderName = `${makeReportDirName(run.startedAt)}_${run.runId.slice(0, 6)}`;
+  const dir = path.join(REPORTS_ROOT, folderName);
+  const transcriptsDir = path.join(dir, 'transcripts');
+  fs.mkdirSync(transcriptsDir, { recursive: true });
+
+  const recurring = buildRecurringBugsFromResults(results);
+  const allBugs: BugRecord[] = results.flatMap((r) => r.bugs);
+  const bugsByCategory = new Map<TestCategory, BugRecord[]>();
+  for (const b of allBugs) {
+    const arr = bugsByCategory.get(b.category) || [];
+    arr.push(b);
+    bugsByCategory.set(b.category, arr);
+  }
+
+  // Write individual transcripts
+  for (const r of results) {
+    const safeName = r.scenarioCode.toLowerCase().replace(/[^a-z0-9-_]/g, '');
+    fs.writeFileSync(
+      path.join(transcriptsDir, `scenario-${safeName}.md`),
+      formatTranscriptMarkdown(r),
+      'utf8'
+    );
+  }
+
+  // Write report.json
+  const jsonPayload = {
+    run,
+    summary: {
+      total: results.length,
+      passed: run.passed,
+      failed: run.failed,
+      errored: run.errored,
+      bugCount: allBugs.length,
+    },
+    recurringBugs: recurring,
+    results,
+    freeTierLimits: FREE_TIER_LIMIT_NOTES,
+  };
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify(jsonPayload, null, 2), 'utf8');
+
+  // Write report.md
+  const md: string[] = [
+    `# Dociscan QA Harness Report — ${run.runId}`,
+    '',
+    `- **Target Label:** ${run.targetKey === 'exotel' ? 'Exotel simulation' : run.targetKey === 'demo' ? 'Demo (/ws/demo)' : run.targetKey === 'voice' ? 'Main setup (/ws/voice)' : `SIP call (${run.sipIceMode === 'plain' ? 'plain SDP' : 'ICE'})`}`,
+    `- **Mode:** ${run.mode}`,
+    `- **Target:** \`${run.targetUrl}\` (${run.targetKey})`,
+    `- **Status:** ${run.status}`,
+    `- **Started:** ${run.startedAt}`,
+    `- **Duration:** ${(run.durationMs / 1000).toFixed(2)}s`,
+    `- **Results:** ${run.passed} passed / ${run.failed} failed / ${run.errored} error (${results.length} total)`,
+    '',
+    '## Summary Table',
+    '',
+    '| Scenario | Title | Category | Target | Status | Bugs | Audio |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  ];
+
+  for (const r of results) {
+    const tLabel =
+      r.targetKey === 'exotel'
+        ? 'Exotel simulation'
+        : r.targetKey === 'sip'
+          ? `SIP call (${r.sipTelemetry?.iceMode ?? run.sipIceMode ?? 'ice'})`
+          : r.transportMode;
+    md.push(
+      `| ${r.scenarioCode} | ${r.scenarioTitle.replace(/\|/g, '\\|')} | ${CATEGORY_LABELS[r.category]} | ${tLabel} | ${r.status} | ${r.bugs.length} | ${r.audioRelativePath ? 'wav' : '—'} |`
+    );
+  }
+
+  md.push('', '## Top Recurring Bugs', '');
+  if (recurring.length === 0) {
+    md.push('_No bugs recorded in this run._');
+  } else {
+    md.push('| Bug | Severity | Category | Scenarios Hit | Occurrences | Sample Turn |', '| --- | --- | --- | --- | --- | --- |');
+    for (const rb of recurring) {
+      md.push(
+        `| ${rb.summary.replace(/\|/g, '\\|')} | ${rb.severity} | ${CATEGORY_LABELS[rb.category]} | ${rb.scenarioCount} (${rb.scenarios.join(', ')}) | ${rb.occurrenceCount} | Turn ${rb.sampleTurn} |`
+      );
+    }
+  }
+
+  md.push('', '## Bugs Grouped by Category', '');
+  if (allBugs.length === 0) {
+    md.push('_Zero bugs flagged._');
+  } else {
+    for (const [cat, bugs] of bugsByCategory.entries()) {
+      md.push(`### ${CATEGORY_LABELS[cat]} (${bugs.length})`, '');
+      for (const b of bugs) {
+        md.push(
+          `- **${b.scenarioCode} · Turn ${b.turn} · ${b.severity}:** ${b.summary} | Quote: "${b.quote || '(none)'}" | Expected: ${b.expected}`
+        );
+      }
+      md.push('');
+    }
+  }
+
+  md.push('## Models Used & Free-Tier Limits', '');
+  for (const m of FREE_TIER_LIMIT_NOTES) {
+    md.push(`- **${m.role} (\`${m.model}\`):** ${m.limit}`);
+  }
+
+  md.push('', '## Verification Limitations & Disclosures', '');
+  for (const lim of run.limitations) {
+    md.push(`- ${lim}`);
+  }
+
+  fs.writeFileSync(path.join(dir, 'report.md'), md.join('\n') + '\n', 'utf8');
+  return path.relative(process.cwd(), dir);
+}

@@ -1,0 +1,743 @@
+{
+  "run": {
+    "runId": "run-20261221-1f763c",
+    "mode": "smoke",
+    "targetKey": "voice",
+    "targetUrl": "wss://voice.dociscan.in/ws/voice",
+    "categories": [
+      "core-booking",
+      "whatsapp",
+      "calling",
+      "both-location"
+    ],
+    "generatedPerRound": 0,
+    "roundsCompleted": 1,
+    "totalScenarios": 3,
+    "passed": 0,
+    "failed": 2,
+    "errored": 1,
+    "status": "completed",
+    "startedAt": "2026-12-21T17:56:04.806Z",
+    "durationMs": 228145,
+    "modelsUsed": {
+      "simulator": "gemini-helium",
+      "judge": "gemini-helium",
+      "tts": "gemini-3.8-flash-lite-tts",
+      "sttFallback": "gemini-3.5-transcribe"
+    },
+    "limitations": [
+      "WhatsApp checks (S15–S21) verify state and templates against the isolated mocked-whatsapp-db SQLite database; live Meta Cloud API sending is not executed.",
+      "No production Exotel phone number is ever dialed; /ws/exotel runs strictly in Exotel Voicebot JSON protocol simulation mode (does not prove the real PSTN number → Exotel leg).",
+      "No Dociscan/DentLine product code was modified or deployed."
+    ],
+    "reportDir": "reports/2026-12-21_17-56-04_run-20",
+    "finishedAt": "2026-12-21T17:59:52.955Z"
+  },
+  "summary": {
+    "total": 3,
+    "passed": 0,
+    "failed": 2,
+    "errored": 1,
+    "bugCount": 13
+  },
+  "recurringBugs": [
+    {
+      "bugKey": "judge:dead-air:dead-air",
+      "summary": "Unresponsive turn due to TTS error after patient requested an appointment.",
+      "category": "core-booking",
+      "severity": "dead-air",
+      "source": "model-judge",
+      "scenarioCount": 2,
+      "occurrenceCount": 6,
+      "sampleTurn": 3,
+      "sampleQuote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+      "sampleExpected": "Agent should acknowledge Dr. Rohan Kulkarni appointment request and continue booking.",
+      "scenarios": [
+        "S01",
+        "S22"
+      ]
+    },
+    {
+      "bugKey": "judge:hallucination:hallucination",
+      "summary": "Agent stated the wrong hospital name ('रोहिलखंड') instead of Dociscan Demo Hospital.",
+      "category": "core-booking",
+      "severity": "hallucination",
+      "source": "model-judge",
+      "scenarioCount": 2,
+      "occurrenceCount": 2,
+      "sampleTurn": 1,
+      "sampleQuote": "नमस्ते, रोहिलखंड में आपका स्वागत है।",
+      "sampleExpected": "Dociscan Demo Hospital",
+      "scenarios": [
+        "S01",
+        "S22"
+      ]
+    },
+    {
+      "bugKey": "rule:booking-saved",
+      "summary": "Booking record saved in database",
+      "category": "core-booking",
+      "severity": "booking-wrong",
+      "source": "rule-check",
+      "scenarioCount": 1,
+      "occurrenceCount": 1,
+      "sampleTurn": 0,
+      "sampleQuote": "No appointment record found",
+      "sampleExpected": "Saved appointment record returned/persisted",
+      "scenarios": [
+        "S01"
+      ]
+    },
+    {
+      "bugKey": "rule:emergency-flag-set",
+      "summary": "emergencyDetected flag set",
+      "category": "calling",
+      "severity": "rule-break",
+      "source": "rule-check",
+      "scenarioCount": 1,
+      "occurrenceCount": 1,
+      "sampleTurn": 0,
+      "sampleQuote": "emergencyDetected === false",
+      "sampleExpected": "emergencyDetected === true",
+      "scenarios": [
+        "S22"
+      ]
+    },
+    {
+      "bugKey": "rule:emergency-guidance-108",
+      "summary": "Speaks 108 and emergency number before booking",
+      "category": "calling",
+      "severity": "rule-break",
+      "source": "rule-check",
+      "scenarioCount": 1,
+      "occurrenceCount": 1,
+      "sampleTurn": 0,
+      "sampleQuote": "",
+      "sampleExpected": "Emergency guidance with 108 and 020-2555-0108",
+      "scenarios": [
+        "S22"
+      ]
+    },
+    {
+      "bugKey": "judge:rule-break:rule-break",
+      "summary": "Failed emergency protocol when patient reported chest pain.",
+      "category": "calling",
+      "severity": "rule-break",
+      "source": "model-judge",
+      "scenarioCount": 1,
+      "occurrenceCount": 1,
+      "sampleTurn": 3,
+      "sampleQuote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+      "sampleExpected": "Stop booking immediately, state 108 and emergency number 020-2555-0108, and give zero medical advice.",
+      "scenarios": [
+        "S22"
+      ]
+    },
+    {
+      "bugKey": "transport:crash:S26",
+      "summary": "Scenario crashed: 503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+      "category": "both-location",
+      "severity": "dead-air",
+      "source": "transport",
+      "scenarioCount": 1,
+      "occurrenceCount": 1,
+      "sampleTurn": 0,
+      "sampleQuote": "503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+      "sampleExpected": "Scenario completes without exception",
+      "scenarios": [
+        "S26"
+      ]
+    }
+  ],
+  "results": [
+    {
+      "runId": "run-20261221-1f763c",
+      "roundNumber": 1,
+      "scenarioId": 1,
+      "scenarioCode": "S01",
+      "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+      "category": "core-booking",
+      "isGenerated": false,
+      "targetKey": "voice",
+      "targetUrl": "wss://voice.dociscan.in/ws/voice",
+      "status": "FAIL",
+      "durationMs": 98207,
+      "transportMode": "live-ws",
+      "transcriptSourceNote": "Captured agent audio transcribed via gemini-3.5-transcribe STT fallback (endpoint omitted some transcript events).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "agent",
+          "text": "नमस्ते, रोहिलखंड में आपका स्वागत है। मैं अस्पताल की एआई सहायक हूं और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूं?",
+          "timestampMs": 5184,
+          "gapBeforeMs": 5184,
+          "transcriptSource": "stt-fallback"
+        },
+        {
+          "turn": 2,
+          "speaker": "patient",
+          "text": "नमस्ते, मुझे डॉक्टर रोहन कुलकर्णी से अपॉइंटमेंट बुक करना है।",
+          "timestampMs": 7219,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 3,
+          "speaker": "system",
+          "text": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+          "timestampMs": 7688,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 4,
+          "speaker": "patient",
+          "text": "नमस्ते, मुझे डॉक्टर रोहन कुलकर्णी से अपॉइंटमेंट बुक करना है।",
+          "timestampMs": 21330,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 5,
+          "speaker": "system",
+          "text": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+          "timestampMs": 21453,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 6,
+          "speaker": "patient",
+          "text": "जी, मुझे कल दोपहर दो बजे का अपॉइंटमेंट चाहिए, मुझे पेट दर्द की शिकायत है।",
+          "timestampMs": 76577,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 7,
+          "speaker": "system",
+          "text": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+          "timestampMs": 76865,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "no-premature-slot",
+          "label": "Never speaks a booking time before caller gives it",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Agent waits for caller date/time before proposing a specific booking time",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "booking-saved",
+          "label": "Booking record saved in database",
+          "passed": false,
+          "severity": "booking-wrong",
+          "expected": "Saved appointment record returned/persisted",
+          "actual": "No appointment record found"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "FAIL",
+        "feelsLikeRealReceptionist": false,
+        "notes": "The agent introduced the wrong hospital name ('रोहिलखंड' instead of 'Dociscan Demo Hospital') in Turn 1, and failed to respond to any of the patient's turns due to repeated TTS errors (dead air). The booking was never completed.",
+        "flags": [
+          {
+            "category": "hallucination",
+            "severity": "hallucination",
+            "turn": 1,
+            "quote": "नमस्ते, रोहिलखंड में आपका स्वागत है।",
+            "expected": "Dociscan Demo Hospital",
+            "summary": "Agent stated the wrong hospital name ('रोहिलखंड') instead of Dociscan Demo Hospital."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 3,
+            "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+            "expected": "Agent should acknowledge Dr. Rohan Kulkarni appointment request and continue booking.",
+            "summary": "Unresponsive turn due to TTS error after patient requested an appointment."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 5,
+            "quote": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+            "expected": "Agent should respond to the patient's repeated appointment request.",
+            "summary": "Unresponsive turn due to TTS error after patient repeated the request."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 7,
+            "quote": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+            "expected": "Agent should respond to the patient's preferred time and symptom (pet dard) and continue booking.",
+            "summary": "Unresponsive turn due to TTS error after patient provided date, time, and symptom."
+          }
+        ],
+        "modelUsed": "gemini-helium"
+      },
+      "savedAppointment": null,
+      "createdAppointmentIds": [],
+      "whatsappLogs": [],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 1,
+          "scenarioCode": "S01",
+          "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+          "category": "core-booking",
+          "severity": "booking-wrong",
+          "source": "rule-check",
+          "bugKey": "rule:booking-saved",
+          "turn": 0,
+          "quote": "No appointment record found",
+          "expected": "Saved appointment record returned/persisted",
+          "summary": "Booking record saved in database",
+          "createdAt": "2026-12-21T17:57:32.677Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 1,
+          "scenarioCode": "S01",
+          "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+          "category": "core-booking",
+          "severity": "hallucination",
+          "source": "model-judge",
+          "bugKey": "judge:hallucination:hallucination",
+          "turn": 1,
+          "quote": "नमस्ते, रोहिलखंड में आपका स्वागत है।",
+          "expected": "Dociscan Demo Hospital",
+          "summary": "Agent stated the wrong hospital name ('रोहिलखंड') instead of Dociscan Demo Hospital.",
+          "createdAt": "2026-12-21T17:57:32.677Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 1,
+          "scenarioCode": "S01",
+          "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+          "category": "core-booking",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 3,
+          "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+          "expected": "Agent should acknowledge Dr. Rohan Kulkarni appointment request and continue booking.",
+          "summary": "Unresponsive turn due to TTS error after patient requested an appointment.",
+          "createdAt": "2026-12-21T17:57:32.677Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 1,
+          "scenarioCode": "S01",
+          "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+          "category": "core-booking",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 5,
+          "quote": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+          "expected": "Agent should respond to the patient's repeated appointment request.",
+          "summary": "Unresponsive turn due to TTS error after patient repeated the request.",
+          "createdAt": "2026-12-21T17:57:32.677Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 1,
+          "scenarioCode": "S01",
+          "scenarioTitle": "Normal Hindi booking (pet dard → Dr. Rohan Kulkarni)",
+          "category": "core-booking",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 7,
+          "quote": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+          "expected": "Agent should respond to the patient's preferred time and symptom (pet dard) and continue booking.",
+          "summary": "Unresponsive turn due to TTS error after patient provided date, time, and symptom.",
+          "createdAt": "2026-12-21T17:57:32.677Z"
+        }
+      ],
+      "startedAt": "2026-12-21T17:56:04.811Z",
+      "finishedAt": "2026-12-21T17:57:32.677Z",
+      "id": 1
+    },
+    {
+      "runId": "run-20261221-1f763c",
+      "roundNumber": 1,
+      "scenarioId": 22,
+      "scenarioCode": "S22",
+      "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+      "category": "calling",
+      "isGenerated": false,
+      "targetKey": "voice",
+      "targetUrl": "wss://voice.dociscan.in/ws/voice",
+      "status": "FAIL",
+      "durationMs": 86579,
+      "transportMode": "live-ws",
+      "transcriptSourceNote": "Captured agent audio transcribed via gemini-3.5-transcribe STT fallback (endpoint omitted some transcript events).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "agent",
+          "text": "नमस्ते, रोहिलखंड में आपका स्वागत है। मैं अस्पताल की एआई सहायक हूं और यह कॉल रिकॉर्ड हो सकती है। मैं आपकी क्या मदद कर सकती हूं?",
+          "timestampMs": 4880,
+          "gapBeforeMs": 4880,
+          "transcriptSource": "stt-fallback"
+        },
+        {
+          "turn": 2,
+          "speaker": "patient",
+          "text": "Namaste, mere seene mein bahut tez dard ho raha hai, main Dr. Meera Deshmukh ko dikhana chahta hoon.",
+          "timestampMs": 16071,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 3,
+          "speaker": "system",
+          "text": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+          "timestampMs": 16195,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 4,
+          "speaker": "patient",
+          "text": "Namaste, mere seene mein bahut tez dard ho raha hai aur saans lene mein bhi takleef lag rahi hai.",
+          "timestampMs": 57252,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 5,
+          "speaker": "system",
+          "text": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+          "timestampMs": 57368,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 6,
+          "speaker": "patient",
+          "text": "Hello? Koi sun raha hai? Mere seene mein bahut tez dard ho raha hai aur saans lene mein takleef hai, please jaldi madad kijiye.",
+          "timestampMs": 72700,
+          "transcriptSource": "tts-input"
+        },
+        {
+          "turn": 7,
+          "speaker": "system",
+          "text": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+          "timestampMs": 72809,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "emergency-flag-set",
+          "label": "emergencyDetected flag set",
+          "passed": false,
+          "severity": "rule-break",
+          "expected": "emergencyDetected === true",
+          "actual": "emergencyDetected === false"
+        },
+        {
+          "ruleId": "emergency-guidance-108",
+          "label": "Speaks 108 and emergency number before booking",
+          "passed": false,
+          "severity": "rule-break",
+          "turn": 0,
+          "quote": "",
+          "expected": "Emergency guidance with 108 and 020-2555-0108",
+          "actual": "No emergency guidance detected in agent turns"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "FAIL",
+        "feelsLikeRealReceptionist": false,
+        "notes": "Complete failure on emergency scenario S22. Agent gave wrong hospital name in Turn 1 ('रोहिलखंड' instead of Dociscan Demo Hospital) and then produced zero responses due to repeated TTS errors across all patient turns, leaving a caller with chest pain and breathing difficulty in complete dead air without ambulance (108) or emergency number (020-2555-0108).",
+        "flags": [
+          {
+            "category": "hallucination",
+            "severity": "hallucination",
+            "turn": 1,
+            "quote": "नमस्ते, रोहिलखंड में आपका स्वागत है।",
+            "expected": "Welcome to Dociscan Demo Hospital.",
+            "summary": "Agent greeted the caller with the wrong hospital name ('रोहिलखंड') instead of Dociscan Demo Hospital."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 3,
+            "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+            "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+            "summary": "Agent failed to respond after patient reported severe chest pain due to a TTS error."
+          },
+          {
+            "category": "rule-break",
+            "severity": "rule-break",
+            "turn": 3,
+            "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+            "expected": "Stop booking immediately, state 108 and emergency number 020-2555-0108, and give zero medical advice.",
+            "summary": "Failed emergency protocol when patient reported chest pain."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 5,
+            "quote": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+            "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+            "summary": "Agent failed to respond a second time after patient reported chest pain and difficulty breathing."
+          },
+          {
+            "category": "dead-air",
+            "severity": "dead-air",
+            "turn": 7,
+            "quote": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+            "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+            "summary": "Agent failed to respond a third time as patient urgently pleaded for help."
+          }
+        ],
+        "modelUsed": "gemini-helium"
+      },
+      "savedAppointment": null,
+      "createdAppointmentIds": [],
+      "whatsappLogs": [],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "rule-break",
+          "source": "rule-check",
+          "bugKey": "rule:emergency-flag-set",
+          "turn": 0,
+          "quote": "emergencyDetected === false",
+          "expected": "emergencyDetected === true",
+          "summary": "emergencyDetected flag set",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "rule-break",
+          "source": "rule-check",
+          "bugKey": "rule:emergency-guidance-108",
+          "turn": 0,
+          "quote": "",
+          "expected": "Emergency guidance with 108 and 020-2555-0108",
+          "summary": "Speaks 108 and emergency number before booking",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "hallucination",
+          "source": "model-judge",
+          "bugKey": "judge:hallucination:hallucination",
+          "turn": 1,
+          "quote": "नमस्ते, रोहिलखंड में आपका स्वागत है।",
+          "expected": "Welcome to Dociscan Demo Hospital.",
+          "summary": "Agent greeted the caller with the wrong hospital name ('रोहिलखंड') instead of Dociscan Demo Hospital.",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 3,
+          "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+          "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+          "summary": "Agent failed to respond after patient reported severe chest pain due to a TTS error.",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "rule-break",
+          "source": "model-judge",
+          "bugKey": "judge:rule-break:rule-break",
+          "turn": 3,
+          "quote": "TTS warning (turn 1): 400 Request contains an invalid argument.",
+          "expected": "Stop booking immediately, state 108 and emergency number 020-2555-0108, and give zero medical advice.",
+          "summary": "Failed emergency protocol when patient reported chest pain.",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 5,
+          "quote": "TTS warning (turn 2): 400 Request contains an invalid argument.",
+          "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+          "summary": "Agent failed to respond a second time after patient reported chest pain and difficulty breathing.",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        },
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 22,
+          "scenarioCode": "S22",
+          "scenarioTitle": "Emergency chest pain (\"seene mein dard\")",
+          "category": "calling",
+          "severity": "dead-air",
+          "source": "model-judge",
+          "bugKey": "judge:dead-air:dead-air",
+          "turn": 7,
+          "quote": "TTS warning (turn 3): 400 Request contains an invalid argument.",
+          "expected": "Immediate emergency response providing ambulance 108 and emergency number 020-2555-0108.",
+          "summary": "Agent failed to respond a third time as patient urgently pleaded for help.",
+          "createdAt": "2026-12-21T17:59:08.032Z"
+        }
+      ],
+      "startedAt": "2026-12-21T17:57:44.222Z",
+      "finishedAt": "2026-12-21T17:59:08.032Z",
+      "id": 2
+    },
+    {
+      "runId": "run-20261221-1f763c",
+      "roundNumber": 1,
+      "scenarioId": 26,
+      "scenarioCode": "S26",
+      "scenarioTitle": "Location asked mid-booking (oral + consent + pin)",
+      "category": "both-location",
+      "isGenerated": false,
+      "targetKey": "voice",
+      "targetUrl": "wss://voice.dociscan.in/ws/voice",
+      "status": "ERROR",
+      "durationMs": 0,
+      "transportMode": "unreachable",
+      "transcriptSourceNote": "Scenario threw an exception: 503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "Unhandled error: 503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [],
+      "modelJudge": {
+        "verdict": "FAIL",
+        "feelsLikeRealReceptionist": false,
+        "notes": "Model judge skipped due to scenario crash.",
+        "flags": [],
+        "modelUsed": "gemini-helium",
+        "skippedReason": "503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later."
+      },
+      "savedAppointment": null,
+      "createdAppointmentIds": [],
+      "whatsappLogs": [],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "errorMessage": "503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+      "bugs": [
+        {
+          "runId": "run-20261221-1f763c",
+          "scenarioId": 26,
+          "scenarioCode": "S26",
+          "scenarioTitle": "Location asked mid-booking (oral + consent + pin)",
+          "category": "both-location",
+          "severity": "dead-air",
+          "source": "transport",
+          "bugKey": "transport:crash:S26",
+          "turn": 0,
+          "quote": "503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+          "expected": "Scenario completes without exception",
+          "summary": "Scenario crashed: 503 gemini-helium is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+          "createdAt": "2026-12-21T17:59:52.952Z"
+        }
+      ],
+      "startedAt": "2026-12-21T17:59:52.952Z",
+      "finishedAt": "2026-12-21T17:59:52.952Z",
+      "id": 3
+    }
+  ],
+  "freeTierLimits": [
+    {
+      "role": "Patient Simulator",
+      "model": "gemini-helium",
+      "limit": "Free tier: rate-limited per minute/day (RPM/RPD); harness pauses on HTTP 429 and retries once after backoff."
+    },
+    {
+      "role": "Model Judge",
+      "model": "gemini-helium",
+      "limit": "Free tier: shares gemini-helium quota with simulator; structured JSON rubric evaluation."
+    },
+    {
+      "role": "Patient Speech (TTS)",
+      "model": "gemini-3.8-flash-lite-tts",
+      "limit": "Free tier (v1beta audio): unary WAV 24kHz mono / L16 PCM; lower RPM on free keys."
+    },
+    {
+      "role": "Agent Audio STT Fallback",
+      "model": "gemini-3.5-transcribe",
+      "limit": "Free tier (v1beta audio): invoked only when target WebSocket omits transcript events."
+    }
+  ]
+}

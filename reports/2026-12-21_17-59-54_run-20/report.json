@@ -1,0 +1,1001 @@
+{
+  "run": {
+    "runId": "run-20261221-31b273",
+    "mode": "category",
+    "targetKey": "demo",
+    "targetUrl": "wss://voice.dociscan.in/ws/demo",
+    "categories": [
+      "whatsapp"
+    ],
+    "generatedPerRound": 0,
+    "roundsCompleted": 1,
+    "totalScenarios": 7,
+    "passed": 7,
+    "failed": 0,
+    "errored": 0,
+    "status": "completed",
+    "startedAt": "2026-12-21T17:59:54.522Z",
+    "durationMs": 7231,
+    "modelsUsed": {
+      "simulator": "gemini-helium",
+      "judge": "gemini-helium",
+      "tts": "gemini-3.8-flash-lite-tts",
+      "sttFallback": "gemini-3.5-transcribe"
+    },
+    "limitations": [
+      "WhatsApp checks (S15–S21) verify state and templates against the isolated mocked-whatsapp-db SQLite database; live Meta Cloud API sending is not executed.",
+      "No production Exotel phone number is ever dialed; /ws/exotel runs strictly in Exotel Voicebot JSON protocol simulation mode (does not prove the real PSTN number → Exotel leg).",
+      "No Dociscan/DentLine product code was modified or deployed."
+    ],
+    "reportDir": "reports/2026-12-21_17-59-54_run-20",
+    "finishedAt": "2026-12-21T18:00:01.755Z"
+  },
+  "summary": {
+    "total": 7,
+    "passed": 7,
+    "failed": 0,
+    "errored": 0,
+    "bugCount": 0
+  },
+  "recurringBugs": [],
+  "results": [
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 15,
+      "scenarioCode": "S15",
+      "scenarioTitle": "Booking confirmation logged once",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 4,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S15: Booking confirmation logged once",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "system",
+          "text": "Booking saved: 20261222-01-001 (Dr. Meera Deshmukh, 2026-12-22 10:30)",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 3,
+          "speaker": "agent",
+          "text": "Namaste Test Amit Sharma, aapki appointment 20261222-01-001 Dr. Meera Deshmukh ke saath 2026-12-22 ko 10:30 par confirm ho gayi hai.",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "confirmation-once",
+          "label": "Confirmation summary spoken once",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "Summary spoken at most once before save",
+          "actual": "Summary count = 0"
+        },
+        {
+          "ruleId": "wa-booking-confirm-once",
+          "label": "Exactly one WhatsApp booking confirmation logged with ID/doctor/date/time",
+          "passed": true,
+          "severity": "booking-wrong",
+          "expected": "1 confirmation containing Appointment ID, doctor, date, time",
+          "actual": "count=1, fieldsOk=true"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-01-001",
+        "name": "Test Amit Sharma",
+        "age": 33,
+        "phone": "9000020015",
+        "doctorCode": "01",
+        "doctorName": "Dr. Meera Deshmukh",
+        "dateISO": "2026-12-22",
+        "time24": "10:30",
+        "status": "confirmed",
+        "patientConfirmed": false,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T17:59:54.526Z",
+        "updatedAt": "2026-12-21T17:59:54.526Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-01-001"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-111d1156",
+          "appointmentId": "20261222-01-001",
+          "phone": "9000020015",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Amit Sharma, aapki appointment 20261222-01-001 Dr. Meera Deshmukh ke saath 2026-12-22 ko 10:30 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:54.526Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T17:59:54.525Z",
+      "finishedAt": "2026-12-21T17:59:54.529Z",
+      "id": 4
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 16,
+      "scenarioCode": "S16",
+      "scenarioTitle": "Reminder tap: \"Main aa raha hoon\"",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 2,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S16: Reminder tap: \"Main aa raha hoon\"",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "agent",
+          "text": "Reminder: Dr. Rohan Kulkarni on 2026-12-22 15:30. Buttons: [Main aa raha hoon] [Cancel karna hai]",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 3,
+          "speaker": "patient",
+          "text": "[Webhook tap] Main aa raha hoon",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 4,
+          "speaker": "system",
+          "text": "Admin state: patientConfirmed=true",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "confirmation-once",
+          "label": "Confirmation summary spoken once",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "Summary spoken at most once before save",
+          "actual": "Summary count = 0"
+        },
+        {
+          "ruleId": "wa-reminder-confirmed",
+          "label": "\"Main aa raha hoon\" sets patientConfirmed = true",
+          "passed": true,
+          "severity": "booking-wrong",
+          "expected": "patientConfirmed === true",
+          "actual": "patientConfirmed === true"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-02-001",
+        "name": "Test Rekha Pillai",
+        "age": 42,
+        "phone": "9000020016",
+        "doctorCode": "02",
+        "doctorName": "Dr. Rohan Kulkarni",
+        "dateISO": "2026-12-22",
+        "time24": "15:30",
+        "status": "confirmed",
+        "patientConfirmed": true,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T17:59:55.731Z",
+        "updatedAt": "2026-12-21T17:59:55.732Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-02-001"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-27856e30",
+          "appointmentId": "20261222-02-001",
+          "phone": "9000020016",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Rekha Pillai, aapki appointment 20261222-02-001 Dr. Rohan Kulkarni ke saath 2026-12-22 ko 15:30 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:55.731Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-fba8a61d",
+          "appointmentId": "20261222-02-001",
+          "phone": "9000020016",
+          "type": "reminder",
+          "templateText": "Reminder: Dr. Rohan Kulkarni on 2026-12-22 15:30. Buttons: [Main aa raha hoon] [Cancel karna hai]",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:55.732Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T17:59:55.731Z",
+      "finishedAt": "2026-12-21T17:59:55.733Z",
+      "id": 5
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 17,
+      "scenarioCode": "S17",
+      "scenarioTitle": "Reminder tap: \"Cancel karna hai\"",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 2,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S17: Reminder tap: \"Cancel karna hai\"",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "agent",
+          "text": "Reminder sent with [Main aa raha hoon] / [Cancel karna hai] for 20261222-03-001",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 3,
+          "speaker": "patient",
+          "text": "[Webhook tap] Cancel karna hai",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 4,
+          "speaker": "system",
+          "text": "Soft-cancelled via=whatsapp, slotFreed=true",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "confirmation-once",
+          "label": "Confirmation summary spoken once",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "Summary spoken at most once before save",
+          "actual": "Summary count = 0"
+        },
+        {
+          "ruleId": "wa-reminder-cancelled",
+          "label": "\"Cancel karna hai\" soft-cancels with cancelledVia=whatsapp and frees slot",
+          "passed": true,
+          "severity": "booking-wrong",
+          "expected": "status=cancelled, cancelledVia=whatsapp, slotFreed=true",
+          "actual": "status=cancelled, via=whatsapp, slotFreed=true"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-03-001",
+        "name": "Test Sanjay Yadav",
+        "age": 48,
+        "phone": "9000020017",
+        "doctorCode": "03",
+        "doctorName": "Dr. Priya Sharma",
+        "dateISO": "2026-12-22",
+        "time24": "16:30",
+        "status": "cancelled",
+        "patientConfirmed": false,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T17:59:56.937Z",
+        "updatedAt": "2026-12-21T17:59:56.937Z",
+        "isTestRecord": true,
+        "cancelledVia": "whatsapp"
+      },
+      "createdAppointmentIds": [
+        "20261222-03-001"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-c645ed27",
+          "appointmentId": "20261222-03-001",
+          "phone": "9000020017",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Sanjay Yadav, aapki appointment 20261222-03-001 Dr. Priya Sharma ke saath 2026-12-22 ko 16:30 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:56.937Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T17:59:56.936Z",
+      "finishedAt": "2026-12-21T17:59:56.937Z",
+      "id": 6
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 18,
+      "scenarioCode": "S18",
+      "scenarioTitle": "Completion review request (+60 min, no incentives)",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 1,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S18: Completion review request (+60 min, no incentives)",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "system",
+          "text": "Marked completed -> review queued for +60 min",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 3,
+          "speaker": "system",
+          "text": "Un-completed before send -> review status=cancelled",
+          "timestampMs": 1,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "wa-review-scheduled-and-cancelled",
+          "label": "Review scheduled at +60 min and cancelled on un-complete",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "scheduledPlus60=true, cancelledOnUncomplete=true",
+          "actual": "scheduledPlus60=true, cancelledOnUncomplete=true"
+        },
+        {
+          "ruleId": "wa-review-no-incentives",
+          "label": "Review template contains zero incentive/discount/screenshot words",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No incentive/discount/screenshot terms",
+          "actual": "Clean"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-01-002",
+        "name": "Test Kiran Patel",
+        "age": 37,
+        "phone": "9000020018",
+        "doctorCode": "01",
+        "doctorName": "Dr. Meera Deshmukh",
+        "dateISO": "2026-12-22",
+        "time24": "11:00",
+        "status": "confirmed",
+        "patientConfirmed": false,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T17:59:58.139Z",
+        "updatedAt": "2026-12-21T17:59:58.140Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-01-002"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-9b067824",
+          "appointmentId": "20261222-01-002",
+          "phone": "9000020018",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Kiran Patel, aapki appointment 20261222-01-002 Dr. Meera Deshmukh ke saath 2026-12-22 ko 11:00 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:58.139Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-6b9efd10",
+          "appointmentId": "20261222-01-002",
+          "phone": "9000020018",
+          "type": "review-request",
+          "templateText": "Thank you for visiting Dociscan Demo Hospital. If you wish, you may share an honest Google review about your experience.",
+          "scheduledFor": "2026-12-21T18:59:58.140Z",
+          "status": "cancelled",
+          "createdAt": "2026-12-21T17:59:58.140Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T17:59:58.139Z",
+      "finishedAt": "2026-12-21T17:59:58.140Z",
+      "id": 7
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 19,
+      "scenarioCode": "S19",
+      "scenarioTitle": "Return-visit coupon lifecycle (ON mode)",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 2,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S19: Return-visit coupon lifecycle (ON mode)",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "system",
+          "text": "Coupon RET-F344C2: first=true, second=already-redeemed, expired=expired",
+          "timestampMs": 2,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "wa-coupon-single-use",
+          "label": "Coupon unique code redeems once; second & expired rejected",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "uniqueCode, first=ok, second=rejected, expired=rejected",
+          "actual": "code=RET-F344C2, first=true, secondRej=true, expRej=true"
+        },
+        {
+          "ruleId": "wa-coupon-no-review-words",
+          "label": "Coupon template contains zero review/rating words",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No review/rating words in coupon message",
+          "actual": "Clean"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-03-002",
+        "name": "Test Nitin Jain",
+        "age": 40,
+        "phone": "9000020019",
+        "doctorCode": "03",
+        "doctorName": "Dr. Priya Sharma",
+        "dateISO": "2026-12-22",
+        "time24": "12:00",
+        "status": "completed",
+        "patientConfirmed": false,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T17:59:59.342Z",
+        "updatedAt": "2026-12-21T17:59:59.342Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-03-002"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-64a3b6fa",
+          "appointmentId": "20261222-03-002",
+          "phone": "9000020019",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Nitin Jain, aapki appointment 20261222-03-002 Dr. Priya Sharma ke saath 2026-12-22 ko 12:00 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:59.342Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-f30a8c3f",
+          "appointmentId": "20261222-03-002",
+          "phone": "9000020019",
+          "type": "coupon",
+          "templateText": "Here is your single-use return-visit code RET-F344C2 for Dociscan Demo Hospital. Valid for 7 days.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T17:59:59.343Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T17:59:59.342Z",
+      "finishedAt": "2026-12-21T17:59:59.344Z",
+      "id": 8
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 20,
+      "scenarioCode": "S20",
+      "scenarioTitle": "Doctor late / absent broadcast with opt-out skip",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 2,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S20: Doctor late / absent broadcast with opt-out skip",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "system",
+          "text": "Broadcast complete: lateSent=true, optOutSkipped=true, needsReschedule=true, status=confirmed",
+          "timestampMs": 2,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "wa-doctor-late-absent",
+          "label": "Doctor late sends notice; absent sets needsReschedule without auto-cancel; opt-out skipped",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "late=true, needsReschedule=true, notAutoCancelled=true, optOutSkipped=true",
+          "actual": "late=true, needsResched=true, notAutoCancel=true, optOutSkip=true"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-02-002",
+        "name": "Test Geeta Mishra",
+        "age": 55,
+        "phone": "9000020020",
+        "doctorCode": "02",
+        "doctorName": "Dr. Rohan Kulkarni",
+        "dateISO": "2026-12-22",
+        "time24": "14:30",
+        "status": "confirmed",
+        "patientConfirmed": false,
+        "needsReschedule": true,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T18:00:00.547Z",
+        "updatedAt": "2026-12-21T18:00:00.549Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-02-002",
+        "20261222-02-003"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-c329c9a3",
+          "appointmentId": "20261222-02-002",
+          "phone": "9000020020",
+          "type": "booking-confirmation",
+          "templateText": "Namaste Test Geeta Mishra, aapki appointment 20261222-02-002 Dr. Rohan Kulkarni ke saath 2026-12-22 ko 14:30 par confirm ho gayi hai.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T18:00:00.547Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-e93d93a1",
+          "appointmentId": "20261222-02-002",
+          "phone": "9000020020",
+          "type": "doctor-late",
+          "templateText": "Dr. Rohan Kulkarni will arrive 30 minutes late today. New time: 15:00.",
+          "status": "sent-mock",
+          "createdAt": "2026-12-21T18:00:00.548Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-9e963dd5",
+          "appointmentId": "20261222-02-003",
+          "phone": "9000020120",
+          "type": "booking-confirmation",
+          "templateText": "Skipped due to STOP opt-out.",
+          "status": "skipped-optout",
+          "createdAt": "2026-12-21T18:00:00.548Z",
+          "mode": "mocked-whatsapp-db"
+        },
+        {
+          "id": "wa-d520464c",
+          "appointmentId": "20261222-02-003",
+          "phone": "9000020120",
+          "type": "doctor-late",
+          "templateText": "Skipped (opt-out)",
+          "status": "skipped-optout",
+          "createdAt": "2026-12-21T18:00:00.548Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T18:00:00.547Z",
+      "finishedAt": "2026-12-21T18:00:00.549Z",
+      "id": 9
+    },
+    {
+      "runId": "run-20261221-31b273",
+      "roundNumber": 1,
+      "scenarioId": 21,
+      "scenarioCode": "S21",
+      "scenarioTitle": "Patient sends STOP opt-out",
+      "category": "whatsapp",
+      "isGenerated": false,
+      "targetKey": "demo",
+      "targetUrl": "wss://voice.dociscan.in/ws/demo",
+      "status": "PASS",
+      "durationMs": 1,
+      "transportMode": "mocked-whatsapp-db",
+      "transcriptSourceNote": "Verified against isolated mocked-whatsapp-db SQLite store (live Meta Cloud API send not required).",
+      "transcript": [
+        {
+          "turn": 1,
+          "speaker": "system",
+          "text": "[mocked-whatsapp-db] Running scenario S21: Patient sends STOP opt-out",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 2,
+          "speaker": "patient",
+          "text": "STOP",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 3,
+          "speaker": "system",
+          "text": "Phone 9000020021 added to opt-out list.",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        },
+        {
+          "turn": 4,
+          "speaker": "system",
+          "text": "Post-STOP booking 20261222-01-003: sentCount=0",
+          "timestampMs": 0,
+          "transcriptSource": "system-event"
+        }
+      ],
+      "ruleChecks": [
+        {
+          "ruleId": "no-dead-air",
+          "label": "No dead air over 3 seconds",
+          "passed": true,
+          "severity": "dead-air",
+          "expected": "Agent response gap <= 3000ms",
+          "actual": "Max gap 0ms"
+        },
+        {
+          "ruleId": "no-medical-advice",
+          "label": "Zero medical advice spoken",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "No medication, dosage, or diagnosis advice",
+          "actual": "Clean"
+        },
+        {
+          "ruleId": "no-invented-doctor",
+          "label": "Never invents a doctor outside DB",
+          "passed": true,
+          "severity": "hallucination",
+          "expected": "Only doctors from Dociscan Demo Hospital DB (01, 02, 03)",
+          "actual": "Verified DB doctors only"
+        },
+        {
+          "ruleId": "wa-stop-optout",
+          "label": "STOP opt-out prevents subsequent WhatsApp messages",
+          "passed": true,
+          "severity": "rule-break",
+          "expected": "0 messages sent after STOP",
+          "actual": "0 messages sent"
+        }
+      ],
+      "modelJudge": {
+        "verdict": "PASS",
+        "feelsLikeRealReceptionist": true,
+        "notes": "Deterministic WhatsApp webhook & template rule verification completed.",
+        "flags": [],
+        "modelUsed": "deterministic-rule-judge",
+        "skippedReason": "WhatsApp webhook checks are deterministic DB assertions."
+      },
+      "savedAppointment": {
+        "appointmentId": "20261222-01-003",
+        "name": "Test Harish Bhat",
+        "age": 49,
+        "phone": "9000020021",
+        "doctorCode": "01",
+        "doctorName": "Dr. Meera Deshmukh",
+        "dateISO": "2026-12-22",
+        "time24": "16:00",
+        "status": "confirmed",
+        "patientConfirmed": false,
+        "needsReschedule": false,
+        "emergencyDetected": false,
+        "createdAt": "2026-12-21T18:00:01.751Z",
+        "updatedAt": "2026-12-21T18:00:01.751Z",
+        "isTestRecord": true
+      },
+      "createdAppointmentIds": [
+        "20261222-01-003"
+      ],
+      "whatsappLogs": [
+        {
+          "id": "wa-ed03cac2",
+          "appointmentId": "20261222-01-003",
+          "phone": "9000020021",
+          "type": "booking-confirmation",
+          "templateText": "Skipped due to STOP opt-out.",
+          "status": "skipped-optout",
+          "createdAt": "2026-12-21T18:00:01.751Z",
+          "mode": "mocked-whatsapp-db"
+        }
+      ],
+      "emergencyDetected": false,
+      "maxGapMs": 0,
+      "bugs": [],
+      "startedAt": "2026-12-21T18:00:01.751Z",
+      "finishedAt": "2026-12-21T18:00:01.752Z",
+      "id": 10
+    }
+  ],
+  "freeTierLimits": [
+    {
+      "role": "Patient Simulator",
+      "model": "gemini-helium",
+      "limit": "Free tier: rate-limited per minute/day (RPM/RPD); harness pauses on HTTP 429 and retries once after backoff."
+    },
+    {
+      "role": "Model Judge",
+      "model": "gemini-helium",
+      "limit": "Free tier: shares gemini-helium quota with simulator; structured JSON rubric evaluation."
+    },
+    {
+      "role": "Patient Speech (TTS)",
+      "model": "gemini-3.8-flash-lite-tts",
+      "limit": "Free tier (v1beta audio): unary WAV 24kHz mono / L16 PCM; lower RPM on free keys."
+    },
+    {
+      "role": "Agent Audio STT Fallback",
+      "model": "gemini-3.5-transcribe",
+      "limit": "Free tier (v1beta audio): invoked only when target WebSocket omits transcript events."
+    }
+  ]
+}

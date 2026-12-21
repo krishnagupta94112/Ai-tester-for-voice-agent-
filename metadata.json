@@ -1,0 +1,6 @@
+{
+  "name": "Dociscan QA Harness",
+  "description": "Standalone AI-vs-AI test harness for the Dociscan voice receptionist with patient simulator, two-layer judge, continuous runner, and live admin panel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

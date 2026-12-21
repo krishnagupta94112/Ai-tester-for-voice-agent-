@@ -1,0 +1,69 @@
+{
+  "run": {
+    "runId": "run-20261221-ee7a2f",
+    "mode": "smoke",
+    "targetKey": "exotel",
+    "targetUrl": "wss://voice.dociscan.in/ws/exotel",
+    "categories": [
+      "core-booking",
+      "whatsapp",
+      "calling",
+      "both-location"
+    ],
+    "generatedPerRound": 0,
+    "roundsCompleted": 1,
+    "totalScenarios": 0,
+    "passed": 0,
+    "failed": 0,
+    "errored": 0,
+    "status": "paused-quota",
+    "startedAt": "2026-12-21T18:19:48.071Z",
+    "durationMs": 83455,
+    "modelsUsed": {
+      "simulator": "gemini-helium",
+      "judge": "gemini-helium",
+      "tts": "gemini-3.8-flash-lite-tts",
+      "sttFallback": "gemini-3.5-transcribe"
+    },
+    "limitations": [
+      "WhatsApp checks (S15–S21) verify state and templates against the isolated mocked-whatsapp-db SQLite database; live Meta Cloud API sending is not executed.",
+      "No production Exotel phone number is ever dialed; /ws/exotel runs strictly in Exotel Voicebot JSON protocol simulation mode (does not prove the real PSTN number → Exotel leg).",
+      "No Dociscan/DentLine product code was modified or deployed.",
+      "Selected target is Exotel simulation mode (/ws/exotel): real PSTN audio leg must be confirmed by a human phone call.",
+      "Stopped early due to rate limit: Rate limit reached during patient-simulator (gemini-helium). Paused for quota reset."
+    ],
+    "reportDir": "reports/2026-12-21_18-19-48_run-20",
+    "finishedAt": "2026-12-21T18:21:11.530Z"
+  },
+  "summary": {
+    "total": 0,
+    "passed": 0,
+    "failed": 0,
+    "errored": 0,
+    "bugCount": 0
+  },
+  "recurringBugs": [],
+  "results": [],
+  "freeTierLimits": [
+    {
+      "role": "Patient Simulator",
+      "model": "gemini-helium",
+      "limit": "Free tier: rate-limited per minute/day (RPM/RPD); harness pauses on HTTP 429 and retries once after backoff."
+    },
+    {
+      "role": "Model Judge",
+      "model": "gemini-helium",
+      "limit": "Free tier: shares gemini-helium quota with simulator; structured JSON rubric evaluation."
+    },
+    {
+      "role": "Patient Speech (TTS)",
+      "model": "gemini-3.8-flash-lite-tts",
+      "limit": "Free tier (v1beta audio): unary WAV 24kHz mono / L16 PCM; lower RPM on free keys."
+    },
+    {
+      "role": "Agent Audio STT Fallback",
+      "model": "gemini-3.5-transcribe",
+      "limit": "Free tier (v1beta audio): invoked only when target WebSocket omits transcript events."
+    }
+  ]
+}
