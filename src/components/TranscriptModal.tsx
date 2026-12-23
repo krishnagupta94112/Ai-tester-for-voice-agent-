@@ -147,9 +147,30 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                   </span>
                 </div>
               )}
+              {result.scriptId && (
+                <div>
+                  <span className="font-medium text-slate-800">Script ID:</span>{' '}
+                  <span className="font-mono">{result.scriptId}</span>
+                </div>
+              )}
               {result.stoppedByOwner && (
                 <div className="text-amber-800 font-medium">
                   Stopped by owner — partial transcript and captured fields preserved.
+                </div>
+              )}
+              {result.patientSessionLost && (
+                <div className="text-amber-800 font-medium">
+                  patient-session-lost — Live patient session dropped unexpectedly mid-call (excluded from agent failures).
+                </div>
+              )}
+              {result.patientDeviation && (
+                <div className="text-amber-800 font-medium">
+                  patient-deviation — Live patient spoke a fact differing from the director script (excluded from agent failures).
+                </div>
+              )}
+              {result.speechMisheard && (
+                <div className="text-slate-700 font-medium">
+                  speech-misheard — Agent heard a near-match drift from intended director fact (excluded from agent blame).
                 </div>
               )}
               {result.extractedFields && Object.values(result.extractedFields).some(Boolean) && (
@@ -173,6 +194,61 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                 <div className="text-red-700 font-medium">Error: {result.errorMessage}</div>
               )}
             </div>
+
+            {result.directorScript && (
+              <section className="border border-slate-200 rounded-lg p-4 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-semibold text-slate-900">
+                    Director Script ({result.directorScript.source})
+                  </h3>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {result.directorScript.scriptId}
+                  </span>
+                </div>
+                <div className="text-slate-600">
+                  {result.directorScript.personaFacts.name}, {result.directorScript.personaFacts.age}{' '}
+                  · <span className="font-mono">{result.directorScript.personaFacts.phone}</span> ·{' '}
+                  {result.directorScript.personaFacts.departmentOrDoctor} ·{' '}
+                  {result.directorScript.personaFacts.dateLabel}{' '}
+                  {result.directorScript.personaFacts.timeLabel}
+                </div>
+                <ol className="list-decimal list-inside space-y-1 text-slate-700 leading-snug">
+                  {result.directorScript.beats.map((b, i) => (
+                    <li key={i}>{b}</li>
+                  ))}
+                </ol>
+              </section>
+            )}
+
+            {(result.patientDeviations?.length ?? 0) > 0 && (
+              <section className="border border-amber-200 bg-amber-50/50 rounded-lg p-4 space-y-1.5 text-xs">
+                <h3 className="font-semibold text-amber-900">
+                  Patient Deviations (Excluded from Agent Failures)
+                </h3>
+                {result.patientDeviations?.map((d, i) => (
+                  <div key={i} className="text-amber-900">
+                    Turn {d.turn} · {d.field}: directed{' '}
+                    <span className="font-mono">{d.directed}</span>, spoken{' '}
+                    <span className="font-mono">{d.spoken}</span>
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {(result.speechMisheardItems?.length ?? 0) > 0 && (
+              <section className="border border-slate-200 bg-slate-50 rounded-lg p-4 space-y-1.5 text-xs">
+                <h3 className="font-semibold text-slate-900">
+                  Speech Misheard (Excluded from Agent Blame)
+                </h3>
+                {result.speechMisheardItems?.map((m, i) => (
+                  <div key={i} className="text-slate-700">
+                    Turn {m.turn} · {m.field}: intended{' '}
+                    <span className="font-mono">{m.intended}</span>, heard{' '}
+                    <span className="font-mono">{m.agentHeard}</span>
+                  </div>
+                ))}
+              </section>
+            )}
 
             {/* Call Audio Player (mixed 8kHz WAV, 7-day retention) */}
             {result.audioRelativePath && (
@@ -294,6 +370,15 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
               <h3 className="text-xs font-semibold text-slate-900">
                 Model Judge ({result.modelJudge.modelUsed})
               </h3>
+              {(result.judgeRuleConflict ||
+                (result.ruleChecks.some((r) => !r.passed) && result.modelJudge.verdict === 'PASS')) && (
+                <div className="border border-amber-300 bg-amber-50 text-amber-900 rounded-lg px-3.5 py-2.5 text-xs">
+                  <span className="font-semibold">Rule vs Judge conflict:</span> Deterministic rule checks{' '}
+                  <span className="font-semibold text-red-700">FAIL</span> while model judge returned{' '}
+                  <span className="font-semibold text-emerald-700">{result.modelJudge.verdict}</span>.
+                  Final scenario status is forced to <span className="font-semibold text-red-700">FAIL</span>.
+                </div>
+              )}
               <div className="border border-slate-200 rounded-lg p-4 text-xs space-y-2">
                 <div>
                   Verdict:{' '}
@@ -308,6 +393,49 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                   </span>{' '}
                   · Feels real: {result.modelJudge.feelsLikeRealReceptionist ? 'yes' : 'no'}
                 </div>
+                {(result.agentSessionId || result.audioSampleRates) && (
+                  <div className="font-mono text-[11px] text-slate-500">
+                    {result.agentSessionId ? `Agent session: ${result.agentSessionId}` : ''}
+                    {result.agentSessionId && result.audioSampleRates ? ' · ' : ''}
+                    {result.audioSampleRates
+                      ? `Rates: patient ${result.audioSampleRates.patientLiveOutHz}→${result.audioSampleRates.patientSentToAgentHz}Hz (${result.audioSampleRates.chunkBytesOutbound}B/${result.audioSampleRates.chunkMs}ms), agent ${result.audioSampleRates.agentOutHz}→${result.audioSampleRates.agentFedToLiveHz}Hz`
+                      : ''}
+                  </div>
+                )}
+                {result.audioTimingMetrics && (
+                  <div className="font-mono text-[11px] text-slate-600">
+                    Timing: {result.audioTimingMetrics.framesSent} frames · mean{' '}
+                    {result.audioTimingMetrics.meanInterFrameGapMs}ms · max{' '}
+                    <span
+                      className={
+                        result.audioTimingMetrics.maxInterFrameGapMs > 250
+                          ? 'text-red-700 font-semibold'
+                          : 'text-emerald-700 font-semibold'
+                      }
+                    >
+                      {result.audioTimingMetrics.maxInterFrameGapMs}ms
+                    </span>{' '}
+                    · &gt;250ms: {result.audioTimingMetrics.gapsOver250MsCount} · underruns:{' '}
+                    {result.audioTimingMetrics.bufferUnderruns} · midSilence:{' '}
+                    {result.audioTimingMetrics.midUtteranceSilenceFrames} · dropped:{' '}
+                    {result.audioTimingMetrics.patientAudioMsDropped}ms · stalls&gt;1s:{' '}
+                    {result.audioTimingMetrics.patientStallsOver1sCount}
+                  </div>
+                )}
+                {(result.transportCloseInfo || result.spokenAppointmentId) && (
+                  <div className="font-mono text-[11px] text-slate-500">
+                    {result.transportCloseInfo
+                      ? `Close: ${result.transportCloseInfo.initiatedBy} (${result.transportCloseInfo.code ?? 'n/a'}: ${result.transportCloseInfo.reason})`
+                      : ''}
+                    {result.transportCloseInfo && result.spokenAppointmentId ? ' · ' : ''}
+                    {result.spokenAppointmentId ? `Spoken ID: ${result.spokenAppointmentId}` : ''}
+                  </div>
+                )}
+                {result.agentCapturedDetails && (
+                  <div className="font-mono text-[11px] text-slate-600 break-all">
+                    Agent state: {JSON.stringify(result.agentCapturedDetails)}
+                  </div>
+                )}
                 <p className="text-slate-600">{result.modelJudge.notes}</p>
                 {result.modelJudge.skippedReason &&
                   result.modelJudge.skippedReason !== result.modelJudge.notes && (
@@ -333,6 +461,18 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
                     <span className="text-slate-500">Negotiated codec</span>
                     <span className="font-mono text-slate-900">
                       {result.sipTelemetry.negotiatedCodec}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2 flex justify-between gap-4">
+                    <span className="text-slate-500">Harness local SIP port</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      {result.sipTelemetry.localSipPort ?? 'none'}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2 flex justify-between gap-4">
+                    <span className="text-slate-500">Harness local RTP port</span>
+                    <span className="font-mono tabular-nums text-slate-900">
+                      {result.sipTelemetry.localRtpPort ?? 'none'}
                     </span>
                   </div>
                   <div className="px-4 py-2 flex justify-between gap-4">

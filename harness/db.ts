@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import { getLiveDailySessionCap } from './config';
 import type {
   BugRecord,
+  LiveSessionQuotaStatus,
   PersistedRunnerState,
   RecurringBugAggregate,
   RunnerStatus,
@@ -224,6 +226,48 @@ function initSchema(db: DatabaseSync): void {
   if (!names.has('stopped_by_owner')) {
     db.exec('ALTER TABLE scenario_results ADD COLUMN stopped_by_owner INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!names.has('script_id')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN script_id TEXT;');
+  }
+  if (!names.has('director_script_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN director_script_json TEXT;');
+  }
+  if (!names.has('patient_deviation')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN patient_deviation INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!names.has('patient_deviations_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN patient_deviations_json TEXT;');
+  }
+  if (!names.has('speech_misheard')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN speech_misheard INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!names.has('speech_misheard_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN speech_misheard_json TEXT;');
+  }
+  if (!names.has('patient_session_lost')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN patient_session_lost INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!names.has('agent_session_id')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN agent_session_id TEXT;');
+  }
+  if (!names.has('audio_sample_rates_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN audio_sample_rates_json TEXT;');
+  }
+  if (!names.has('judge_rule_conflict')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN judge_rule_conflict INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!names.has('agent_captured_details_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN agent_captured_details_json TEXT;');
+  }
+  if (!names.has('audio_timing_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN audio_timing_json TEXT;');
+  }
+  if (!names.has('transport_close_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN transport_close_json TEXT;');
+  }
+  if (!names.has('spoken_appointment_id')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN spoken_appointment_id TEXT;');
+  }
 
   const runCols = db.prepare('PRAGMA table_info(runs)').all() as { name: string }[];
   const runNames = new Set(runCols.map((c) => c.name));
@@ -236,8 +280,31 @@ function initSchema(db: DatabaseSync): void {
   if (!runNames.has('model_calls_count')) {
     db.exec('ALTER TABLE runs ADD COLUMN model_calls_count INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!runNames.has('deviation_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN deviation_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('misheard_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN misheard_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('session_lost_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN session_lost_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('script_requests_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN script_requests_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('judge_requests_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN judge_requests_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!runNames.has('live_sessions_count')) {
+    db.exec('ALTER TABLE runs ADD COLUMN live_sessions_count INTEGER NOT NULL DEFAULT 0;');
+  }
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS live_session_usage (
+      day_utc TEXT PRIMARY KEY,
+      sessions_used INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS runner_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       is_on INTEGER NOT NULL DEFAULT 0,
@@ -348,8 +415,9 @@ export function insertRun(run: RunSummary): void {
       generated_per_round, rounds_completed, total_scenarios,
       passed, failed, errored, status, started_at, finished_at,
       duration_ms, report_dir, models_json, limitations_json, sip_ice_mode,
-      stopped_count, model_calls_count
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      stopped_count, model_calls_count, deviation_count, misheard_count, session_lost_count,
+      script_requests_count, judge_requests_count, live_sessions_count
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.runId,
     run.mode,
@@ -371,7 +439,13 @@ export function insertRun(run: RunSummary): void {
     JSON.stringify(run.limitations),
     run.sipIceMode ?? null,
     run.stoppedCount ?? 0,
-    run.modelCallsCount ?? 0
+    run.modelCallsCount ?? 0,
+    run.deviationCount ?? 0,
+    run.misheardCount ?? 0,
+    run.sessionLostCount ?? 0,
+    run.roleCounters?.scriptRequests ?? 0,
+    run.roleCounters?.judgeRequests ?? 0,
+    run.roleCounters?.liveSessions ?? 0
   );
 }
 
@@ -386,6 +460,12 @@ export function updateRun(run: RunSummary): void {
       errored = ?,
       stopped_count = ?,
       model_calls_count = ?,
+      deviation_count = ?,
+      misheard_count = ?,
+      session_lost_count = ?,
+      script_requests_count = ?,
+      judge_requests_count = ?,
+      live_sessions_count = ?,
       status = ?,
       finished_at = ?,
       duration_ms = ?,
@@ -400,6 +480,12 @@ export function updateRun(run: RunSummary): void {
     run.errored,
     run.stoppedCount ?? 0,
     run.modelCallsCount ?? 0,
+    run.deviationCount ?? 0,
+    run.misheardCount ?? 0,
+    run.sessionLostCount ?? 0,
+    run.roleCounters?.scriptRequests ?? 0,
+    run.roleCounters?.judgeRequests ?? 0,
+    run.roleCounters?.liveSessions ?? 0,
     run.status,
     run.finishedAt ?? null,
     run.durationMs,
@@ -422,8 +508,12 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
         whatsapp_logs_json, emergency_detected, max_gap_ms,
         hangup_latency_ms, error_message, started_at, finished_at,
         audio_path, exotel_events_json, mid_call_flags_json, sip_telemetry_json,
-        extracted_fields_json, stopped_by_owner
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        extracted_fields_json, stopped_by_owner,
+        script_id, director_script_json, patient_deviation, patient_deviations_json,
+        speech_misheard, speech_misheard_json, patient_session_lost,
+        agent_session_id, audio_sample_rates_json, judge_rule_conflict, agent_captured_details_json,
+        audio_timing_json, transport_close_json, spoken_appointment_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       result.runId,
@@ -456,7 +546,21 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
       result.midCallFlags ? JSON.stringify(result.midCallFlags) : null,
       result.sipTelemetry ? JSON.stringify(result.sipTelemetry) : null,
       result.extractedFields ? JSON.stringify(result.extractedFields) : null,
-      result.stoppedByOwner ? 1 : 0
+      result.stoppedByOwner ? 1 : 0,
+      result.scriptId ?? null,
+      result.directorScript ? JSON.stringify(result.directorScript) : null,
+      result.patientDeviation ? 1 : 0,
+      result.patientDeviations ? JSON.stringify(result.patientDeviations) : null,
+      result.speechMisheard ? 1 : 0,
+      result.speechMisheardItems ? JSON.stringify(result.speechMisheardItems) : null,
+      result.patientSessionLost ? 1 : 0,
+      result.agentSessionId ?? null,
+      result.audioSampleRates ? JSON.stringify(result.audioSampleRates) : null,
+      result.judgeRuleConflict ? 1 : 0,
+      result.agentCapturedDetails ? JSON.stringify(result.agentCapturedDetails) : null,
+      result.audioTimingMetrics ? JSON.stringify(result.audioTimingMetrics) : null,
+      result.transportCloseInfo ? JSON.stringify(result.transportCloseInfo) : null,
+      result.spokenAppointmentId ?? null
     );
 
   const bugStmt = db.prepare(`
@@ -502,6 +606,14 @@ function mapRunRow(row: Record<string, unknown>): RunSummary {
     errored: Number(row.errored),
     stoppedCount: Number(row.stopped_count ?? 0),
     modelCallsCount: Number(row.model_calls_count ?? 0),
+    roleCounters: {
+      scriptRequests: Number(row.script_requests_count ?? 0),
+      judgeRequests: Number(row.judge_requests_count ?? 0),
+      liveSessions: Number(row.live_sessions_count ?? 0),
+    },
+    deviationCount: Number(row.deviation_count ?? 0),
+    misheardCount: Number(row.misheard_count ?? 0),
+    sessionLostCount: Number(row.session_lost_count ?? 0),
     status: row.status as RunSummary['status'],
     startedAt: String(row.started_at),
     finishedAt: row.finished_at ? String(row.finished_at) : undefined,
@@ -562,6 +674,30 @@ function mapScenarioResultRow(row: Record<string, unknown>): ScenarioRunResult {
     midCallFlags: row.mid_call_flags_json ? JSON.parse(String(row.mid_call_flags_json)) : undefined,
     extractedFields: row.extracted_fields_json ? JSON.parse(String(row.extracted_fields_json)) : undefined,
     stoppedByOwner: Number(row.stopped_by_owner ?? 0) === 1,
+    scriptId: row.script_id ? String(row.script_id) : undefined,
+    directorScript: row.director_script_json ? JSON.parse(String(row.director_script_json)) : undefined,
+    patientDeviation: Number(row.patient_deviation ?? 0) === 1,
+    patientDeviations: row.patient_deviations_json ? JSON.parse(String(row.patient_deviations_json)) : [],
+    speechMisheard: Number(row.speech_misheard ?? 0) === 1,
+    speechMisheardItems: row.speech_misheard_json ? JSON.parse(String(row.speech_misheard_json)) : [],
+    patientSessionLost: Number(row.patient_session_lost ?? 0) === 1,
+    agentSessionId: row.agent_session_id ? String(row.agent_session_id) : undefined,
+    audioSampleRates: row.audio_sample_rates_json
+      ? JSON.parse(String(row.audio_sample_rates_json))
+      : undefined,
+    judgeRuleConflict: Number(row.judge_rule_conflict ?? 0) === 1,
+    agentCapturedDetails: row.agent_captured_details_json
+      ? JSON.parse(String(row.agent_captured_details_json))
+      : undefined,
+    audioTimingMetrics: row.audio_timing_json
+      ? JSON.parse(String(row.audio_timing_json))
+      : undefined,
+    transportCloseInfo: row.transport_close_json
+      ? JSON.parse(String(row.transport_close_json))
+      : undefined,
+    spokenAppointmentId: row.spoken_appointment_id
+      ? String(row.spoken_appointment_id)
+      : undefined,
     targetLabel:
       row.target_key === 'exotel'
         ? 'Exotel simulation'
@@ -591,7 +727,7 @@ export function getAllTimeTotals(): { total: number; passed: number; failed: num
       `SELECT
          COUNT(*) as total,
          SUM(CASE WHEN status = 'PASS' THEN 1 ELSE 0 END) as passed,
-         SUM(CASE WHEN status IN ('FAIL', 'ERROR') THEN 1 ELSE 0 END) as failed
+         SUM(CASE WHEN status IN ('FAIL', 'ERROR') AND COALESCE(patient_session_lost, 0) = 0 THEN 1 ELSE 0 END) as failed
        FROM scenario_results`
     )
     .get() as { total: number; passed: number | null; failed: number | null };
@@ -599,6 +735,78 @@ export function getAllTimeTotals(): { total: number; passed: number; failed: num
     total: Number(row.total || 0),
     passed: Number(row.passed || 0),
     failed: Number(row.failed || 0),
+  };
+}
+
+export function getAllTimeQualityTagCounts(): {
+  deviations: number;
+  misheard: number;
+  sessionLost: number;
+} {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN COALESCE(patient_deviation, 0) = 1 THEN 1 ELSE 0 END) as deviations,
+         SUM(CASE WHEN COALESCE(speech_misheard, 0) = 1 THEN 1 ELSE 0 END) as misheard,
+         SUM(CASE WHEN COALESCE(patient_session_lost, 0) = 1 THEN 1 ELSE 0 END) as session_lost
+       FROM scenario_results`
+    )
+    .get() as {
+    deviations: number | null;
+    misheard: number | null;
+    session_lost: number | null;
+  };
+  return {
+    deviations: Number(row.deviations || 0),
+    misheard: Number(row.misheard || 0),
+    sessionLost: Number(row.session_lost || 0),
+  };
+}
+
+export function getCurrentDayUtc(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function getLiveSessionUsageToday(dayUtc = getCurrentDayUtc()): number {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT sessions_used FROM live_session_usage WHERE day_utc = ?')
+    .get(dayUtc) as { sessions_used: number } | undefined;
+  return Number(row?.sessions_used || 0);
+}
+
+export function incrementLiveSessionUsage(dayUtc = getCurrentDayUtc()): number {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO live_session_usage (day_utc, sessions_used) VALUES (?, 1)
+     ON CONFLICT(day_utc) DO UPDATE SET sessions_used = sessions_used + 1`
+  ).run(dayUtc);
+  return getLiveSessionUsageToday(dayUtc);
+}
+
+export function getLiveSessionQuotaStatus(
+  dayUtc = getCurrentDayUtc(),
+  capOverride?: number | null
+): LiveSessionQuotaStatus {
+  const dailyCap = capOverride !== undefined ? capOverride : getLiveDailySessionCap();
+  const sessionsUsedToday = getLiveSessionUsageToday(dayUtc);
+  if (dailyCap === null) {
+    return {
+      dayUtc,
+      sessionsUsedToday,
+      dailyCap: null,
+      remaining: null,
+      capReached: false,
+    };
+  }
+  const remaining = Math.max(0, dailyCap - sessionsUsedToday);
+  return {
+    dayUtc,
+    sessionsUsedToday,
+    dailyCap,
+    remaining,
+    capReached: sessionsUsedToday >= dailyCap,
   };
 }
 

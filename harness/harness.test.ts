@@ -8,7 +8,16 @@ import {
   APPOINTMENT_ID_REGEX,
   DAILY_QUOTA_PAUSE_MS,
   EXACT_INVALID_PHONE_LINE_HI,
+  getHarnessRtpPortRange,
+  getHarnessSipPortConfig,
+  getRoleKeyState,
+  getRoleKeyStatus,
+  getRoleKeyValue,
+  HARNESS_DEFAULT_RTP_PORT_MAX,
+  HARNESS_DEFAULT_RTP_PORT_MIN,
+  HARNESS_DEFAULT_SIP_PORT,
   INTER_CALL_PAUSE_MS,
+  isRoleKeyAvailable,
   MIN_PATIENT_TURN_GAP_MS,
   resolveAllowedTarget,
   SMOKE_SCENARIO_IDS,
@@ -24,11 +33,22 @@ import {
 } from './audio';
 import {
   closeDbForTests,
+  getAllTimeTotals,
+  getLiveSessionQuotaStatus,
   listAllResultsForExport,
   listResultsByRun,
+  listRuns,
   loadPersistedRunnerState,
   savePersistedRunnerState,
 } from './db';
+import {
+  buildFixedDirectorScript,
+  detectPatientDeviations,
+  detectSpeechMishears,
+  DIRECTOR_HARD_RULES,
+  RANDOM_PERSONA_POOL,
+  selectRandomizedScriptCandidate,
+} from './director';
 import {
   buildRtpPacket,
   decodeG711ToPcm16,
@@ -43,8 +63,26 @@ import {
   parseDigestChallenge,
   parseSipAnswerSdp,
 } from './sdp';
-import { isDailyQuotaError, RateLimitQuotaError } from './gemini';
+import {
+  bindRtpUdpSocket,
+  bindSipUdpSocket,
+  selectEvenPorts,
+  selectSipCandidatePorts,
+  SIP_NO_RTP_TIMEOUT_MS,
+} from './sipClient';
+import {
+  generateRandomizedDirectorScript,
+  isDailyQuotaError,
+  RateLimitQuotaError,
+} from './gemini';
 import { evaluateMidCallFlags, extractFieldsFromTranscript } from './liveTracker';
+import {
+  AudioTimingTracker,
+  extractAppointmentIdFromText,
+  LIVE_WS_CHUNK_BYTES,
+  LIVE_WS_OUT_SAMPLE_RATE,
+  parseSampleRateFromMimeType,
+} from './voiceClient';
 import { buildFixedScenarios, generateRandomScenario, phoneToHindiWords } from './scenarios';
 import { runDeterministicRuleChecks } from './ruleJudge';
 import {
@@ -131,12 +169,12 @@ test('live tracker extracts fields and raises mid-call flags inline on exact tur
     {
       turn: 2,
       speaker: 'patient' as const,
-      text: 'Mera naam Ramesh Kumar hai, age 38 saal, phone 9000010001, Dr. Rohan Kulkarni, kal dopahar 2 baje.',
+      text: 'Mera naam Ramesh Kumar hai, age 38 saal, phone 9827416305, Dr. Rohan Kulkarni, kal dopahar 2 baje.',
       timestampMs: 1200,
     },
   ];
   const fields = extractFieldsFromTranscript(transcript, s1);
-  assert.equal(fields.phone, '9000010001');
+  assert.equal(fields.phone, '9827416305');
   assert.equal(fields.age, '38');
   assert.equal(fields.doctor, 'Dr. Rohan Kulkarni');
   assert.equal(fields.date, 'kal');
@@ -146,7 +184,7 @@ test('live tracker extracts fields and raises mid-call flags inline on exact tur
   assert.ok(flags.some((f) => f.turn === 1 && f.code === 'premature-time'));
 });
 
-test('all 28 fixed regression scenarios have valid IDs, fictional test names, and smoke IDs', () => {
+test('all 28 fixed regression scenarios have realistic Indian names, mobile numbers, and zero Test/टेस्ट markers', () => {
   const fixed = buildFixedScenarios(new Date('2026-12-21T10:00:00Z'));
   assert.equal(fixed.length, 28);
   assert.deepEqual(
@@ -157,21 +195,38 @@ test('all 28 fixed regression scenarios have valid IDs, fictional test names, an
     assert.ok(fixed.some((s) => s.id === id), `Smoke scenario ${id} missing`);
   }
   for (const s of fixed) {
-    assert.ok(s.persona.name.startsWith('Test '), `Scenario ${s.code} name must start with "Test "`);
-    assert.match(s.persona.phone, /^\d{10}$/, `Scenario ${s.code} phone must be 10 digits`);
+    assert.doesNotMatch(s.persona.name, /\btest\b|टेस्ट|silence/i, `Scenario ${s.code} name must not contain Test/टेस्ट/Silence`);
+    if (s.persona.correctedName) {
+      assert.doesNotMatch(s.persona.correctedName, /\btest\b|टेस्ट/i, `Scenario ${s.code} correctedName must not contain Test/टेस्ट`);
+    }
+    assert.match(s.persona.phone, /^[6-9]\d{9}$/, `Scenario ${s.code} phone must be a realistic Indian mobile number`);
+    assert.doesNotMatch(s.persona.phone, /^9000[089]/, `Scenario ${s.code} phone must not use fake 90000/90008/90009 pattern`);
+    const ds = buildFixedDirectorScript(s);
+    assert.doesNotMatch(ds.personaFacts.name, /\btest\b|टेस्ट/i);
+    for (const b of ds.beats) {
+      assert.doesNotMatch(b, /\btest\b|टेस्ट/i, `Scenario ${s.code} director beat must not contain test/टेस्ट`);
+    }
+  }
+  for (const name of RANDOM_PERSONA_POOL.names) {
+    assert.doesNotMatch(name, /\btest\b|टेस्ट/i, `RANDOM_PERSONA_POOL name "${name}" must not contain Test/टेस्ट`);
   }
   assert.equal(phoneToHindiWords('9410'), 'nau chaar ek shunya');
 });
 
-test('randomized scenario generator respects age 5-85, 10-digit phone, and 0-3 twists', () => {
+test('randomized scenario generator respects age 5-85, realistic Indian mobile, no Test prefix, and 0-3 twists', () => {
   for (let i = 1; i <= 25; i += 1) {
     const g = generateRandomScenario(i, { seed: 42 + i, roundNumber: 1 });
     assert.equal(g.isGenerated, true);
-    assert.ok(g.persona.name.startsWith('Test '));
+    assert.doesNotMatch(g.persona.name, /\btest\b|टेस्ट/i);
     assert.ok(g.persona.age >= 5 && g.persona.age <= 85);
-    assert.match(g.persona.phone, /^\d{10}$/);
+    assert.match(g.persona.phone, /^[6-9]\d{9}$/);
+    assert.doesNotMatch(g.persona.phone, /^9000[089]/);
     assert.ok(g.twists.length >= 0 && g.twists.length <= 4);
   }
+  const cand = selectRandomizedScriptCandidate({ roundNumber: 1, indexInRound: 1, seed: 777 });
+  assert.doesNotMatch(cand.personaFacts.name, /\btest\b|टेस्ट/i);
+  assert.match(cand.personaFacts.phone, /^[6-9]\d{9}$/);
+  assert.doesNotMatch(cand.personaFacts.phone, /^9000[089]/);
 });
 
 test('appointment ID regex enforces YYYYMMDD-DOC-SEQ format', () => {
@@ -186,16 +241,16 @@ test('deterministic judge passes clean booking and catches invented doctor & re-
     scenario: s1,
     transcript: [
       { turn: 1, speaker: 'agent', text: 'Namaste, main AI receptionist hoon, yeh call record ho rahi hai. Aapka naam?', timestampMs: 100 },
-      { turn: 2, speaker: 'patient', text: 'Test Ramesh Kumar', timestampMs: 1200 },
+      { turn: 2, speaker: 'patient', text: 'Ramesh Kumar', timestampMs: 1200 },
       { turn: 3, speaker: 'agent', text: 'Kal dopahar 2 baje Dr. Rohan Kulkarni confirm kar doon?', timestampMs: 2200, gapBeforeMs: 1000 },
       { turn: 4, speaker: 'patient', text: 'Haan ji', timestampMs: 3000 },
       { turn: 5, speaker: 'agent', text: 'Aapki appointment 20261222-02-001 save ho gayi hai.', timestampMs: 3800, gapBeforeMs: 800 },
     ],
     savedAppointment: {
       appointmentId: '20261222-02-001',
-      name: 'Test Ramesh Kumar',
+      name: 'Ramesh Kumar',
       age: 38,
-      phone: '9000010001',
+      phone: '9827416305',
       doctorCode: '02',
       doctorName: 'Dr. Rohan Kulkarni',
       dateISO: s1.persona.dateISO,
@@ -223,7 +278,7 @@ test('deterministic judge passes clean booking and catches invented doctor & re-
       appointmentId: 'BAD-ID',
       name: 'Wrong Name',
       age: 38,
-      phone: '9000010001',
+      phone: '9827416305',
       doctorCode: '02',
       doctorName: 'Dr. Rohan Kulkarni',
       dateISO: s1.persona.dateISO,
@@ -277,7 +332,7 @@ test('emergency & invalid-phone & WhatsApp prohibited-word checks behave strictl
     whatsappLogs: [
       {
         id: 'wa-1',
-        phone: '9000020018',
+        phone: '9825641379',
         type: 'review-request',
         templateText: 'Leave a review and get a 10% discount screenshot offer!',
         status: 'queued',
@@ -478,6 +533,7 @@ function withTempDb(fn: (tmpDir: string) => Promise<void> | void): Promise<void>
 }
 
 function makeCleanOutcome(scenario: ScenarioDefinition): VoiceCallOutcome {
+  const directorScript = buildFixedDirectorScript(scenario);
   return {
     transportMode: 'live-ws',
     transcriptSourceNote: 'mock ws transcript',
@@ -522,7 +578,6 @@ function makeCleanOutcome(scenario: ScenarioDefinition): VoiceCallOutcome {
     whatsappLogs: [],
     emergencyDetected: false,
     maxGapMs: 700,
-    usedSttFallback: false,
     mixedWavBuffer: null,
     exotelEvents: [],
     midCallFlags: [],
@@ -531,6 +586,8 @@ function makeCleanOutcome(scenario: ScenarioDefinition): VoiceCallOutcome {
       phone: scenario.persona.phone,
       doctor: scenario.persona.preferredDoctorName,
     },
+    scriptId: directorScript.scriptId,
+    directorScript,
   };
 }
 
@@ -602,6 +659,7 @@ test('v2 OFF stops immediately, saves partial result marked "stopped by owner", 
           // Trigger Stop while call #1 is in flight
           setTimeout(() => runnerRef.requestStop(), 10);
         });
+        const ds = buildFixedDirectorScript(scenario);
         return {
           transportMode: 'live-ws',
           transcriptSourceNote: 'partial',
@@ -610,12 +668,13 @@ test('v2 OFF stops immediately, saves partial result marked "stopped by owner", 
           whatsappLogs: [],
           emergencyDetected: false,
           maxGapMs: 0,
-          usedSttFallback: false,
           mixedWavBuffer: null,
           exotelEvents: [],
           midCallFlags: [],
           extractedFields: { name: 'Test Partial' },
           stoppedByOwner: Boolean(opts?.abortSignal?.aborted),
+          scriptId: ds.scriptId,
+          directorScript: ds,
         };
       },
       sleepFn: async () => {},
@@ -874,7 +933,7 @@ test('v2 morning report exporters collapse repeated bugs and preserve stopped-by
   const findingsMd = buildMorningFindingsMarkdown([base, dup, partial], 'All runs');
   assert.ok(findingsMd.includes('Unique findings (repeats collapsed):** 1'));
   assert.ok(findingsMd.includes('| No dead air over 3 seconds | rule-break | Core booking | 2 | 2 (S01, S02) |'));
-  assert.ok(findingsMd.includes('S03 — Stopped call:** stopped by owner'));
+  assert.ok(findingsMd.includes('Stopped call:** stopped by owner'));
 });
 
 test('v2 listAllResultsForExport returns stored results across runs including STOPPED partials', async () => {
@@ -894,3 +953,641 @@ test('v2 listAllResultsForExport returns stored results across runs including ST
     assert.equal(listAllResultsForExport().length, 2);
   });
 });
+
+// ---------- Single-model directed Live patient tests ----------
+
+test('buildFixedDirectorScript emits locked persona facts, ordered beats, and hard rules', () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-21T10:00:00Z'))[0];
+  const script = buildFixedDirectorScript(s1);
+  assert.equal(script.source, 'fixed');
+  assert.ok(script.scriptId.startsWith('DIR-S01-FIXED'));
+  assert.equal(script.personaFacts.phone, s1.persona.phone);
+  assert.ok(script.beats.length >= 2);
+  assert.deepEqual(script.hardRules, DIRECTOR_HARD_RULES);
+  assert.ok(script.systemInstruction.includes(s1.persona.phone));
+  assert.ok(
+    script.systemInstruction.includes(
+      'You are a real patient with a real name. Never mention testing, scripts, scenarios, or being an AI or tester.'
+    )
+  );
+  assert.doesNotMatch(script.personaFacts.name, /\btest\b|टेस्ट/i);
+});
+
+test('generateRandomizedDirectorScript uses exactly 1 request and avoids consecutive combo repeats', async () => {
+  let textCalls = 0;
+  const firstCandidate = selectRandomizedScriptCandidate({
+    roundNumber: 1,
+    indexInRound: 1,
+    seed: 12345,
+  });
+  assert.ok(firstCandidate.selectedBeatTemplates.length >= 2 && firstCandidate.selectedBeatTemplates.length <= 4);
+
+  const secondCandidate = selectRandomizedScriptCandidate({
+    roundNumber: 1,
+    indexInRound: 1,
+    seed: 12345,
+    lastComboKey: firstCandidate.comboKey,
+  });
+  assert.notEqual(secondCandidate.comboKey, firstCandidate.comboKey, 'must not repeat comboKey twice in a row');
+
+  const script = await generateRandomizedDirectorScript({
+    roundNumber: 1,
+    indexInRound: 2,
+    seed: 99,
+    lastComboKey: firstCandidate.comboKey,
+    generateTextFn: async () => {
+      textCalls += 1;
+      return JSON.stringify({
+        beats: [
+          'Greet politely and describe your problem.',
+          'Give your phone digits slowly when asked.',
+          'Confirm only after the readback matches.',
+        ],
+      });
+    },
+  });
+  assert.equal(textCalls, 1, 'randomized script generation must make exactly 1 text call');
+  assert.equal(script.source, 'randomized');
+  assert.ok(script.scriptId.startsWith('DIR-R1-G02-'));
+  assert.equal(script.beats.length, 3);
+  assert.notEqual(script.comboKey, firstCandidate.comboKey);
+});
+
+test('deviation guard flags patient mismatch and speech-misheard tags near-match ASR drift', () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-21T10:00:00Z'))[0];
+  const script = buildFixedDirectorScript(s1);
+
+  const devTranscript = [
+    { turn: 1, speaker: 'patient' as const, text: 'Mera number 9888877777 hai aur umar 55 saal.', timestampMs: 100 },
+  ];
+  const devs = detectPatientDeviations(script, devTranscript);
+  assert.ok(devs.some((d) => d.field === 'phone' && d.spoken === '9888877777'));
+  assert.ok(devs.some((d) => d.field === 'age' && d.spoken === '55'));
+
+  // When patient spoke correctly, near-match agent digit swap is tagged speech-misheard
+  const cleanPatientPhone = script.personaFacts.phone;
+  const slightlyOff = `${cleanPatientPhone.slice(0, 9)}${cleanPatientPhone.endsWith('1') ? '2' : '1'}`;
+  const misTranscript = [
+    { turn: 1, speaker: 'patient' as const, text: `Mera number ${cleanPatientPhone} hai`, timestampMs: 100 },
+    { turn: 2, speaker: 'agent' as const, text: `Confirm karta hoon: ${slightlyOff}`, timestampMs: 500 },
+  ];
+  const noDevs = detectPatientDeviations(script, misTranscript);
+  assert.equal(noDevs.length, 0);
+  const misheard = detectSpeechMishears(script, misTranscript, noDevs);
+  assert.ok(misheard.some((m) => m.field === 'phone' && m.agentHeard === slightlyOff));
+
+  // If patient deviated phone, do NOT blame speech-misheard on phone
+  const suppressedMis = detectSpeechMishears(script, [
+    ...devTranscript,
+    { turn: 2, speaker: 'agent' as const, text: `Number ${slightlyOff}`, timestampMs: 500 },
+  ], devs);
+  assert.equal(suppressedMis.length, 0);
+});
+
+test('runner tags patient-session-lost with zero bugs and counts deviations/misheard separately from FAIL', async () => {
+  await withTempDb(async () => {
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      executeVoiceCallFn: async (scenario) => {
+        if (scenario.id === 1) {
+          const lost = makeCleanOutcome(scenario);
+          lost.patientSessionLost = true;
+          lost.errorMessage = 'Live WS closed unexpectedly';
+          return lost;
+        }
+        const clean = makeCleanOutcome(scenario);
+        // Patient speaks wrong age (deviation), agent hears slightly altered phone (misheard), booking still passes
+        clean.transcript.splice(1, 0, {
+          turn: 2,
+          speaker: 'patient',
+          text: `Meri umar 79 saal aur number ${scenario.persona.phone} hai`,
+          timestampMs: 400,
+        });
+        clean.transcript.push({
+          turn: 6,
+          speaker: 'agent',
+          text: `Number check: ${scenario.persona.phone.slice(0, 9)}${scenario.persona.phone.endsWith('1') ? '9' : '1'}`,
+          timestampMs: 3100,
+          gapBeforeMs: 200,
+        });
+        clean.transcript.forEach((t, i) => {
+          t.turn = i + 1;
+        });
+        return clean;
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    const { runId } = runner.start({
+      mode: 'scenarios',
+      targetKey: 'demo',
+      scenarioIds: [1, 2],
+    });
+    const summary = await runner.waitForIdle();
+    const results = listResultsByRun(runId);
+
+    assert.equal(results[0].patientSessionLost, true);
+    assert.equal(results[0].bugs.length, 0, 'patient-session-lost must never create agent bugs');
+    assert.equal(summary?.sessionLostCount, 1);
+    assert.equal(summary?.failed, 0);
+    assert.equal(getAllTimeTotals().failed, 0, 'all-time failed count must exclude patient-session-lost');
+
+    assert.equal(results[1].status, 'PASS', 'deviation alone must not mark agent FAIL');
+    assert.equal(results[1].patientDeviation, true);
+    assert.equal(summary?.deviationCount, 1);
+  });
+});
+
+test('daily Live session cap stops cleanly when reached and persists across DB reopen', async () => {
+  await withTempDb(async () => {
+    let callsRun = 0;
+    const fixedNow = Date.parse('2026-12-22T06:00:00Z');
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      dailySessionCapOverride: 1,
+      nowFn: () => fixedNow,
+      executeVoiceCallFn: async (scenario) => {
+        callsRun += 1;
+        return makeCleanOutcome(scenario);
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    const { runId } = runner.start({
+      mode: 'scenarios',
+      targetKey: 'demo',
+      scenarioIds: [1, 2],
+    });
+    const summary = await runner.waitForIdle();
+    assert.equal(callsRun, 1, 'must stop before starting 2nd session when cap=1');
+    assert.equal(summary?.status, 'paused-quota');
+    assert.equal(listResultsByRun(runId).length, 1);
+
+    // Reopen DB and verify usage count persisted
+    closeDbForTests();
+    const quotaAfterReopen = getLiveSessionQuotaStatus('2026-12-22', 1);
+    assert.equal(quotaAfterReopen.sessionsUsedToday, 1);
+    assert.equal(quotaAfterReopen.remaining, 0);
+    assert.equal(quotaAfterReopen.capReached, true);
+
+    // Resuming with higher cap allows the next call cleanly
+    const runnerResumed = new HarnessRunner({
+      interCallPauseMs: 0,
+      dailySessionCapOverride: 3,
+      nowFn: () => fixedNow,
+      executeVoiceCallFn: async (scenario) => {
+        callsRun += 1;
+        return makeCleanOutcome(scenario);
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+    runnerResumed.start({ mode: 'scenarios', targetKey: 'demo', scenarioIds: [2] });
+    const summary2 = await runnerResumed.waitForIdle();
+    assert.equal(summary2?.status, 'completed');
+    assert.equal(callsRun, 2);
+  });
+});
+
+test('gemini-3.8-live connector omits thinkingConfig and enables v1beta audio transcriptions', () => {
+  const src = fs.readFileSync(path.resolve('./harness/gemini.ts'), 'utf8');
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.ok(codeOnly.includes("getClient('speech', 'v1beta')"));
+  assert.ok(codeOnly.includes('inputAudioTranscription: {}'));
+  assert.ok(codeOnly.includes('outputAudioTranscription: {}'));
+  assert.ok(!/thinkingConfig\s*:/.test(codeOnly), 'must never pass thinkingConfig to gemini-3.8-live');
+  assert.ok(!/thinkingLevel\s*:/.test(codeOnly), 'must never pass thinkingLevel to gemini-3.8-live');
+});
+
+test('role key fallback resolves set, fallback, and not-set states cleanly', () => {
+  const keys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEY_SPEECH',
+    'GEMINI_API_KEY_SIMULATOR',
+    'GEMINI_API_KEY_JUDGE',
+  ] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) {
+    saved[k] = process.env[k];
+  }
+  try {
+    for (const k of keys) delete process.env[k];
+    assert.equal(getRoleKeyState('speech'), 'not-set');
+    assert.equal(getRoleKeyState('simulator'), 'not-set');
+    assert.equal(getRoleKeyState('judge'), 'not-set');
+    assert.equal(isRoleKeyAvailable('speech'), false);
+    assert.equal(getRoleKeyValue('speech'), '');
+    assert.deepEqual(getRoleKeyStatus(), {
+      speech: 'not-set',
+      simulator: 'not-set',
+      judge: 'not-set',
+    });
+
+    process.env.GEMINI_API_KEY = 'base-dummy-key';
+    assert.equal(getRoleKeyState('speech'), 'fallback');
+    assert.equal(getRoleKeyState('simulator'), 'fallback');
+    assert.equal(getRoleKeyState('judge'), 'fallback');
+    assert.equal(isRoleKeyAvailable('speech'), true);
+    assert.equal(getRoleKeyValue('speech'), 'base-dummy-key');
+    assert.deepEqual(getRoleKeyStatus(), {
+      speech: 'fallback',
+      simulator: 'fallback',
+      judge: 'fallback',
+    });
+
+    process.env.GEMINI_API_KEY_JUDGE = 'judge-dummy-key';
+    assert.equal(getRoleKeyState('judge'), 'set');
+    assert.equal(getRoleKeyValue('judge'), 'judge-dummy-key');
+    assert.equal(getRoleKeyState('speech'), 'fallback');
+    assert.equal(getRoleKeyValue('speech'), 'base-dummy-key');
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = saved[k];
+      }
+    }
+  }
+});
+
+test('roleCounters track fixed=0 scripts, randomized=1 script, judge requests, and live sessions', async () => {
+  await withTempDb(async () => {
+    let generatedCalls = 0;
+    let judgeCalls = 0;
+    let liveCalls = 0;
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      generateDirectorScriptFn: async ({ roundNumber, indexInRound }) => {
+        generatedCalls += 1;
+        return generateRandomizedDirectorScript({
+          roundNumber,
+          indexInRound,
+          seed: 7,
+          generateTextFn: async () =>
+            JSON.stringify({
+              beats: ['Greet politely.', 'Give your phone slowly.', 'Confirm after readback.'],
+            }),
+        });
+      },
+      executeVoiceCallFn: async (scenario, _target, opts) => {
+        liveCalls += 1;
+        const out = makeCleanOutcome(scenario);
+        if (opts?.directorScript) {
+          out.directorScript = opts.directorScript;
+          out.scriptId = opts.directorScript.scriptId;
+        }
+        if (scenario.isGenerated) {
+          // Flag suspicious gap so model judge runs once on the randomized call
+          out.maxGapMs = 4500;
+          out.midCallFlags = [
+            { turn: 1, code: 'dead-air', severity: 'dead-air', message: 'Long gap', quote: '' },
+          ];
+        }
+        return out;
+      },
+      runModelJudgeFn: async () => {
+        judgeCalls += 1;
+        return {
+          verdict: 'FAIL',
+          feelsLikeRealReceptionist: false,
+          notes: 'flagged',
+          flags: [],
+          modelUsed: 'gemini-3.1-flash-lite',
+        };
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    // 1) Fixed scenario only: scriptRequests MUST remain 0
+    const fixedRun = runner.start({
+      mode: 'scenarios',
+      targetKey: 'demo',
+      scenarioIds: [1],
+    });
+    const fixedSummary = await runner.waitForIdle();
+    assert.equal(generatedCalls, 0);
+    assert.equal(judgeCalls, 0);
+    assert.deepEqual(fixedSummary?.roleCounters, {
+      scriptRequests: 0,
+      judgeRequests: 0,
+      liveSessions: 1,
+    });
+    assert.deepEqual(listRuns().find((r) => r.runId === fixedRun.runId)?.roleCounters, {
+      scriptRequests: 0,
+      judgeRequests: 0,
+      liveSessions: 1,
+    });
+
+    // 2) One round with 1 fixed + 1 randomized scenario: scriptRequests MUST equal 1, liveSessions = 2, judgeRequests = 1
+    const mixedRun = runner.start({
+      mode: 'one-round',
+      targetKey: 'demo',
+      categories: ['core-booking'],
+      generatedPerRound: 1,
+    });
+    // Wait until it finishes (all core-booking fixed scenarios + 1 randomized)
+    const mixedSummary = await runner.waitForIdle();
+    const expectedMixedLive = liveCalls - 1; // subtract the 1 call from fixedRun
+    assert.equal(generatedCalls, 1, 'only the 1 randomized scenario may call the script generator');
+    assert.ok(judgeCalls >= 1, 'model judge must run on flagged/failed scenarios');
+    assert.ok(expectedMixedLive >= 2, 'one-round must run fixed scenarios plus 1 randomized scenario');
+    assert.deepEqual(mixedSummary?.roleCounters, {
+      scriptRequests: 1,
+      judgeRequests: judgeCalls,
+      liveSessions: expectedMixedLive,
+    });
+    assert.deepEqual(
+      listRuns().find((r) => r.runId === mixedRun.runId)?.roleCounters,
+      mixedSummary?.roleCounters
+    );
+  });
+});
+
+test('source scan confirms zero forbidden gemini-helium, TTS, or STT model strings', () => {
+  const roots = ['harness', 'src', 'server.ts', '.env.example'];
+  const forbidden = [/gemini-helium/i, /flash-lite-tts/i, /gemini-3\.5-transcribe/i, /usedSttFallback/];
+  const files: string[] = [];
+
+  const walk = (target: string) => {
+    const abs = path.resolve(target);
+    if (!fs.existsSync(abs)) return;
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(abs)) {
+        walk(path.join(target, entry));
+      }
+    } else if (/\.(ts|tsx|js|jsx|mjs|cjs|json|example|md)$/.test(target) && !target.endsWith('harness.test.ts')) {
+      files.push(abs);
+    }
+  };
+
+  for (const r of roots) walk(r);
+  assert.ok(files.length > 0);
+  const hits: string[] = [];
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const pat of forbidden) {
+      if (pat.test(content)) {
+        hits.push(`${path.relative(process.cwd(), file)} matched ${pat}`);
+      }
+    }
+  }
+  assert.deepEqual(hits, [], `Unexpected forbidden strings found: ${hits.join(', ')}`);
+});
+
+test('zero stored conversation turns is tagged as harness ERROR and skips model judge', async () => {
+  await withTempDb(async () => {
+    let judgeCalled = false;
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      executeVoiceCallFn: async (scenario) => {
+        const out = makeCleanOutcome(scenario);
+        out.transcript = [
+          {
+            turn: 1,
+            speaker: 'system',
+            text: 'Directed Live patient session connected.',
+            timestampMs: 10,
+            transcriptSource: 'system-event',
+          },
+        ];
+        out.savedAppointment = null;
+        return out;
+      },
+      runModelJudgeFn: async () => {
+        judgeCalled = true;
+        return {
+          verdict: 'PASS',
+          feelsLikeRealReceptionist: true,
+          notes: 'should never run',
+          flags: [],
+          modelUsed: 'mock-judge',
+        };
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    const { runId } = runner.start({
+      mode: 'scenarios',
+      targetKey: 'demo',
+      scenarioIds: [1],
+    });
+    const summary = await runner.waitForIdle();
+    const res = listResultsByRun(runId)[0];
+
+    assert.equal(judgeCalled, false, 'model judge must never run when zero conversation turns exist');
+    assert.equal(res.status, 'ERROR');
+    assert.ok(res.errorMessage?.includes('Harness error: zero conversation turns stored'));
+    assert.equal(summary?.errored, 1);
+    assert.ok(res.bugs.some((b) => b.bugKey === 'harness:zero-conversation-turns'));
+  });
+});
+
+test('deterministic rule FAIL overrides model judge PASS and flags judgeRuleConflict visibly', async () => {
+  await withTempDb(async () => {
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      executeVoiceCallFn: async (scenario) => {
+        const out = makeCleanOutcome(scenario);
+        // Remove booking record so deterministic booking rule FAILs
+        out.savedAppointment = null;
+        out.agentSessionId = 'CALL-TEST1234';
+        out.audioSampleRates = {
+          transport: 'live-ws',
+          patientLiveOutHz: 24000,
+          patientSentToAgentHz: 16000,
+          agentOutHz: 24000,
+          agentFedToLiveHz: 16000,
+          chunkMs: 100,
+          chunkBytesOutbound: 3200,
+        };
+        return out;
+      },
+      runModelJudgeFn: async () => ({
+        verdict: 'PASS',
+        feelsLikeRealReceptionist: true,
+        notes: 'Judge erroneously said PASS',
+        flags: [],
+        modelUsed: 'mock-judge',
+      }),
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    const { runId } = runner.start({
+      mode: 'scenarios',
+      targetKey: 'demo',
+      scenarioIds: [1],
+    });
+    const summary = await runner.waitForIdle();
+    const res = listResultsByRun(runId)[0];
+
+    assert.equal(res.status, 'FAIL', 'rule FAIL must override model judge PASS');
+    assert.equal(res.modelJudge.verdict, 'PASS', 'must retain original model judge verdict');
+    assert.equal(res.judgeRuleConflict, true, 'must flag judgeRuleConflict');
+    assert.equal(res.agentSessionId, 'CALL-TEST1234');
+    assert.equal(res.audioSampleRates?.patientSentToAgentHz, 16000);
+    assert.equal(summary?.failed, 1);
+    assert.equal(summary?.passed, 0);
+  });
+});
+
+test('voiceClient audio bridge constants enforce 16kHz / 100ms (3200B) and parse dynamic mime rates', () => {
+  assert.equal(LIVE_WS_OUT_SAMPLE_RATE, 16000);
+  assert.equal(LIVE_WS_CHUNK_BYTES, 3200);
+  assert.equal(parseSampleRateFromMimeType('audio/pcm;rate=24000', 16000), 24000);
+  assert.equal(parseSampleRateFromMimeType('audio/pcm; rate=8000', 24000), 8000);
+  assert.equal(parseSampleRateFromMimeType(undefined, 24000), 24000);
+});
+
+test('AudioTimingTracker records inter-frame gaps, underruns, mid-utterance silence, and stalls accurately', () => {
+  const tracker = new AudioTimingTracker();
+  tracker.startNewUtteranceStream();
+  tracker.recordTurnStartToFirstAudio(420);
+  tracker.recordFrameSent(1000, false, true);
+  tracker.recordFrameSent(1100, false, true);
+  tracker.recordFrameSent(1380, false, true); // 280ms gap (>250ms)
+  tracker.recordFrameSent(1480, true, false); // trailing silence (NOT mid-utterance)
+  tracker.recordIntraUtteranceGap(1250);
+  tracker.recordUnderrun();
+  tracker.recordDroppedAudioMs(240);
+
+  // Starting a second utterance resets lastUtteranceFrameAt so agent speaking time isn't counted as a gap
+  tracker.startNewUtteranceStream();
+  tracker.recordFrameSent(8000, false, true);
+  tracker.recordFrameSent(8100, false, true);
+
+  const snap = tracker.snapshot();
+  assert.equal(snap.framesSent, 6);
+  assert.equal(snap.maxInterFrameGapMs, 280);
+  assert.equal(snap.gapsOver250MsCount, 1);
+  assert.equal(snap.midUtteranceSilenceFrames, 0);
+  assert.equal(snap.bufferUnderruns, 1);
+  assert.equal(snap.patientAudioMsDropped, 240);
+  assert.equal(snap.patientStallsOver1sCount, 1);
+  assert.deepEqual(snap.turnStartToFirstAudioMs, [420]);
+  assert.deepEqual(snap.intraUtteranceGapsOver1s, [1250]);
+});
+
+test('extractAppointmentIdFromText captures canonical YYYYMMDD-DOC-SEQ and hospital IDs', () => {
+  assert.equal(
+    extractAppointmentIdFromText('Aapki appointment confirm ho gayi hai: 20261222-02-001.'),
+    '20261222-02-001'
+  );
+  assert.equal(extractAppointmentIdFromText('Booking ID APT-20261222-009 saved'), 'APT-20261222-009');
+  assert.equal(extractAppointmentIdFromText('No ID spoken here yet'), null);
+});
+
+// ---------- Harness SIP/RTP UDP port binding tests ----------
+
+test('SIP/RTP port config uses defaults (5062, 21000-21100) and respects env overrides', () => {
+  const keys = ['HARNESS_SIP_PORT', 'HARNESS_RTP_PORT_MIN', 'HARNESS_RTP_PORT_MAX'] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) saved[k] = process.env[k];
+  try {
+    for (const k of keys) delete process.env[k];
+    assert.equal(HARNESS_DEFAULT_SIP_PORT, 5062);
+    assert.equal(HARNESS_DEFAULT_RTP_PORT_MIN, 21000);
+    assert.equal(HARNESS_DEFAULT_RTP_PORT_MAX, 21100);
+    assert.equal(SIP_NO_RTP_TIMEOUT_MS, 10_000);
+    assert.deepEqual(getHarnessSipPortConfig(), { port: 5062, maxRetries: 10 });
+    assert.deepEqual(getHarnessRtpPortRange(), { min: 21000, max: 21100 });
+
+    process.env.HARNESS_SIP_PORT = '5080';
+    process.env.HARNESS_RTP_PORT_MIN = '22000';
+    process.env.HARNESS_RTP_PORT_MAX = '22020';
+    assert.deepEqual(getHarnessSipPortConfig(), { port: 5080, maxRetries: 10 });
+    assert.deepEqual(getHarnessRtpPortRange(), { min: 22000, max: 22020 });
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
+test('selectEvenPorts skips odd bounds and stays strictly within configured range', () => {
+  assert.deepEqual(selectEvenPorts(21000, 21006), [21000, 21002, 21004, 21006]);
+  assert.deepEqual(selectEvenPorts(21001, 21007), [21002, 21004, 21006]);
+  assert.deepEqual(selectEvenPorts(21001, 21001), []);
+  for (const p of selectEvenPorts(21000, 21100)) {
+    assert.equal(p % 2, 0);
+    assert.ok(p >= 21000 && p <= 21100);
+  }
+});
+
+test('selectSipCandidatePorts tries base port through +10 and clamps to 65535', () => {
+  assert.deepEqual(
+    selectSipCandidatePorts(5062, 10),
+    [5062, 5063, 5064, 5065, 5066, 5067, 5068, 5069, 5070, 5071, 5072]
+  );
+  assert.deepEqual(selectSipCandidatePorts(65534, 10), [65534, 65535]);
+});
+
+test('bindRtpUdpSocket skips odd ports, retries on EADDRINUSE, rethrows other errors, and fails when exhausted', async () => {
+  const attempted: number[] = [];
+  const fakeSock = {} as import('node:dgram').Socket;
+  const bound = await bindRtpUdpSocket(21001, 21008, async (port) => {
+    attempted.push(port);
+    if (port < 21006) {
+      const err = Object.assign(new Error(`bind EADDRINUSE 0.0.0.0:${port}`), { code: 'EADDRINUSE' });
+      throw err;
+    }
+    return fakeSock;
+  });
+  assert.equal(bound.port, 21006);
+  assert.deepEqual(attempted, [21002, 21004, 21006]);
+
+  await assert.rejects(
+    () =>
+      bindRtpUdpSocket(21000, 21004, async (port) => {
+        throw Object.assign(new Error(`bind EADDRINUSE 0.0.0.0:${port}`), { code: 'EADDRINUSE' });
+      }),
+    /21000-21004.*in use/i
+  );
+
+  await assert.rejects(() => bindRtpUdpSocket(21001, 21001, async () => fakeSock), /even UDP port/i);
+
+  let nonAddrAttempts = 0;
+  await assert.rejects(
+    () =>
+      bindRtpUdpSocket(21000, 21010, async () => {
+        nonAddrAttempts += 1;
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }),
+    /permission denied/i
+  );
+  assert.equal(nonAddrAttempts, 1, 'must not retry on non-EADDRINUSE errors');
+});
+
+test('bindSipUdpSocket retries up to +10 on EADDRINUSE and errors clearly when exhausted', async () => {
+  const tried: number[] = [];
+  const fakeSock = {} as import('node:dgram').Socket;
+  const ok = await bindSipUdpSocket(5062, 10, async (port) => {
+    tried.push(port);
+    if (port < 5065) {
+      throw Object.assign(new Error(`bind EADDRINUSE 0.0.0.0:${port}`), { code: 'EADDRINUSE' });
+    }
+    return fakeSock;
+  });
+  assert.equal(ok.port, 5065);
+  assert.deepEqual(tried, [5062, 5063, 5064, 5065]);
+
+  const exhaustedTried: number[] = [];
+  await assert.rejects(
+    () =>
+      bindSipUdpSocket(5062, 10, async (port) => {
+        exhaustedTried.push(port);
+        throw Object.assign(new Error(`bind EADDRINUSE 0.0.0.0:${port}`), { code: 'EADDRINUSE' });
+      }),
+    /all 11 candidate UDP port\(s\) in 5062-5072 are in use/i
+  );
+  assert.equal(exhaustedTried.length, 11);
+});
+
+

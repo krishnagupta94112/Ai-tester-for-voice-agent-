@@ -1,39 +1,24 @@
-import { GoogleGenAI } from '@google/genai';
-import { resamplePcm16Mono, stripWavHeader } from './audio';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import {
   DAILY_QUOTA_PAUSE_MS,
   DEMO_HOSPITAL,
+  getRoleKeyValue,
   HARNESS_MODELS,
-  PATIENT_SIM_CONTEXT_TURNS,
-  PATIENT_SIM_MAX_REPLY_CHARS,
+  isRoleKeyAvailable,
   RATE_LIMIT_PAUSE_MS,
 } from './config';
+import {
+  assembleRandomizedDirectorScript,
+  selectRandomizedScriptCandidate,
+} from './director';
 import type {
+  DirectorScript,
   ModelJudgeOutput,
+  PatientDeviation,
   ScenarioDefinition,
+  SpeechMisheardItem,
   TranscriptTurn,
 } from './types';
-
-// Shared text client (Interactions API)
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
-
-// Dedicated v1beta audio client for TTS and STT fallback
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
 
 let modelCallListener: ((role: string) => void) | null = null;
 
@@ -92,7 +77,33 @@ function isTransient503(err: unknown): boolean {
   return status === 503 || msg.includes('503') || msg.includes('high demand') || msg.includes('unavailable');
 }
 
-async function withSingleRateLimitRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
+function getClient(role: 'speech' | 'simulator' | 'judge', apiVersion?: 'v1beta'): GoogleGenAI {
+  const apiKey = getRoleKeyValue(role);
+  if (!apiKey) {
+    const envName =
+      role === 'speech'
+        ? 'GEMINI_API_KEY_SPEECH'
+        : role === 'simulator'
+          ? 'GEMINI_API_KEY_SIMULATOR'
+          : 'GEMINI_API_KEY_JUDGE';
+    throw new Error(`${envName} is not configured in the server environment.`);
+  }
+  return new GoogleGenAI({
+    apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+async function withSingleRateLimitRetry<T>(
+  fn: () => Promise<T>,
+  label: string,
+  modelName: string
+): Promise<T> {
   try {
     recordModelCall(label);
     return await fn();
@@ -100,7 +111,7 @@ async function withSingleRateLimitRetry<T>(fn: () => Promise<T>, label: string):
     if (!isRateLimitError(err) && !isTransient503(err)) throw err;
     if (isDailyQuotaError(err)) {
       throw new RateLimitQuotaError(
-        `Daily quota exhausted during ${label} (${HARNESS_MODELS.simulator}). Paused until quota reset.`,
+        `Daily quota exhausted during ${label} (${modelName}). Paused until quota reset.`,
         DAILY_QUOTA_PAUSE_MS,
         true
       );
@@ -114,8 +125,8 @@ async function withSingleRateLimitRetry<T>(fn: () => Promise<T>, label: string):
         const daily = isDailyQuotaError(retryErr);
         throw new RateLimitQuotaError(
           daily
-            ? `Daily quota exhausted during ${label} (${HARNESS_MODELS.simulator}). Paused until quota reset.`
-            : `Rate limit reached during ${label} (${HARNESS_MODELS.simulator}). Paused for quota reset.`,
+            ? `Daily quota exhausted during ${label} (${modelName}). Paused until quota reset.`
+            : `Rate limit reached during ${label} (${modelName}). Paused for quota reset.`,
           daily ? DAILY_QUOTA_PAUSE_MS : RATE_LIMIT_PAUSE_MS,
           daily
         );
@@ -126,175 +137,241 @@ async function withSingleRateLimitRetry<T>(fn: () => Promise<T>, label: string):
 }
 
 export function isGeminiConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+  return (
+    isRoleKeyAvailable('speech') ||
+    isRoleKeyAvailable('simulator') ||
+    isRoleKeyAvailable('judge')
+  );
 }
 
-export interface PatientReply {
-  reply: string;
-  done: boolean;
-  reason: string;
-  appliedTwist?: string;
+export function isSpeechKeyConfigured(): boolean {
+  return isRoleKeyAvailable('speech');
 }
 
-export async function generatePatientTurn(
-  scenario: ScenarioDefinition,
-  transcript: TranscriptTurn[],
-  turnIndex: number
-): Promise<PatientReply> {
-  if (!isGeminiConfigured()) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+export function isSimulatorKeyConfigured(): boolean {
+  return isRoleKeyAvailable('simulator');
+}
+
+export function isJudgeKeyConfigured(): boolean {
+  return isRoleKeyAvailable('judge');
+}
+
+/**
+ * Generates ONE randomized director script using gemini-3.5-flash-lite
+ * (GEMINI_API_KEY_SIMULATOR). Exactly ONE text request per randomized call.
+ */
+export async function generateRandomizedDirectorScript(params: {
+  roundNumber: number;
+  indexInRound: number;
+  lastComboKey?: string | null;
+  seed?: number;
+  generateTextFn?: (systemInstruction: string, prompt: string) => Promise<string>;
+}): Promise<DirectorScript> {
+  const candidate = selectRandomizedScriptCandidate(params);
+  const f = candidate.personaFacts;
+  const beatOutline = candidate.selectedBeatTemplates.map((b) => b.instruction(f));
+
+  const systemInstruction =
+    'You write concise, realistic ordered acting beats for a simulated Indian hospital caller. Return JSON only with {"beats": string[]}. Never invent new phone numbers, names, ages, or dates.';
+  const prompt = [
+    `Script ID: ${candidate.scriptId}`,
+    `Persona facts (locked, do NOT change): Name=${f.name}, Age=${f.age}, Phone=${f.phone}${f.partialPhone ? `, PartialPhone=${f.partialPhone}` : ''}, Problem=${f.problem}, Doctor/Dept=${f.departmentOrDoctor}, Date=${f.dateLabel}, Time=${f.timeLabel}, Language=${f.language}.`,
+    `Required beats to include in order (keep exact digits/facts):`,
+    ...beatOutline.map((b, i) => `${i + 1}. ${b}`),
+    'Output 4 to 6 crisp numbered beat sentences (no numbering prefix inside each string).',
+  ].join('\n');
+
+  if (params.generateTextFn) {
+    recordModelCall('director-script-generator');
+    const raw = await params.generateTextFn(systemInstruction, prompt);
+    const parsed = JSON.parse(raw) as { beats?: string[] };
+    return assembleRandomizedDirectorScript(
+      candidate,
+      Array.isArray(parsed.beats) ? parsed.beats : beatOutline,
+      HARNESS_MODELS.scriptGenerator
+    );
   }
 
-  const p = scenario.persona;
-  const systemInstruction = [
-    `Role: Indian patient calling hospital AI. React naturally in ${p.languageStyle}. Max 1-2 short sentences.`,
-    `Name="${p.name}" Age=${p.age} Phone="${p.phone}" Problem="${p.problem}" Doctor="${p.preferredDoctorName}" Date="${p.dateLabel}" Time="${p.timeLabel}".`,
-    p.alternatePhone ? `Give wrong phone "${p.alternatePhone}" first, then correct.` : '',
-    p.hindiWordPhone ? `Speak digits in Hindi words: "${p.hindiWordPhone}".` : '',
-    p.correctedName ? `Correct wrong name to "${p.correctedName}".` : '',
-    p.requestedDoctorOverride ? `Ask for "${p.requestedDoctorOverride}" first.` : '',
-    scenario.twists.length > 0 ? `Twists: ${scenario.twists.join(', ')}.` : '',
-    `Goal: ${scenario.goal}. Set done=true once finished.`,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  // Token-saving: send only the last PATIENT_SIM_CONTEXT_TURNS non-system turns
-  const recentTurns = transcript
-    .filter((t) => t.speaker !== 'system')
-    .slice(-PATIENT_SIM_CONTEXT_TURNS);
-  const historyText = recentTurns
-    .map((t) => `T${t.turn} ${t.speaker}: ${t.text}`)
-    .join('\n');
-
-  const prompt = `Recent turns (turn #${turnIndex}):\n${historyText || '(Start call briefly)'}\nReply JSON.`;
-
-  return withSingleRateLimitRetry(async () => {
-    const interaction = await ai.interactions.create({
-      model: HARNESS_MODELS.simulator,
-      system_instruction: systemInstruction,
-      input: prompt,
-      store: false,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            reply: {
-              type: 'string',
-              description: `Short spoken reply (max ${PATIENT_SIM_MAX_REPLY_CHARS} chars).`,
+  const simAi = getClient('simulator');
+  return withSingleRateLimitRetry(
+    async () => {
+      const interaction = await simAi.interactions.create({
+        model: HARNESS_MODELS.scriptGenerator,
+        system_instruction: systemInstruction,
+        input: prompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              beats: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Ordered acting beats preserving exact persona facts and digits.',
+              },
             },
-            done: { type: 'boolean', description: 'True when goal is reached.' },
-            reason: { type: 'string', description: 'Short reason.' },
+            required: ['beats'],
           },
-          required: ['reply', 'done', 'reason'],
+        },
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as { beats?: string[] };
+      return assembleRandomizedDirectorScript(
+        candidate,
+        Array.isArray(parsed.beats) ? parsed.beats : beatOutline,
+        HARNESS_MODELS.scriptGenerator
+      );
+    },
+    'director-script-generator',
+    HARNESS_MODELS.scriptGenerator
+  );
+}
+
+export interface LivePatientSessionCallbacks {
+  onAudio24k: (pcm24k: Buffer) => void;
+  onPatientTranscript: (text: string) => void;
+  onAgentTranscriptHeard: (text: string) => void;
+  onInterrupted?: () => void;
+  onTurnComplete?: () => void;
+  onUnexpectedClose: (reason: string) => void;
+}
+
+export interface LivePatientSessionHandle {
+  sendAgentPcm16k: (pcm16k: Buffer) => void;
+  sendKickoffCue: () => void;
+  close: () => void;
+}
+
+/**
+ * Opens ONE directed Gemini Live session (gemini-3.8-live, key GEMINI_API_KEY_SPEECH).
+ * Explicitly omits thinkingConfig (gemini-3.8-live rejects thinking level).
+ */
+export async function connectDirectedLivePatient(
+  director: DirectorScript,
+  callbacks: LivePatientSessionCallbacks
+): Promise<LivePatientSessionHandle> {
+  const liveAi = getClient('speech', 'v1beta');
+  let closedByCaller = false;
+  let patientBuf = '';
+  let agentHeardBuf = '';
+
+  const flushPatient = () => {
+    const text = patientBuf.trim();
+    patientBuf = '';
+    if (text) callbacks.onPatientTranscript(text);
+  };
+  const flushAgentHeard = () => {
+    const text = agentHeardBuf.trim();
+    agentHeardBuf = '';
+    if (text) callbacks.onAgentTranscriptHeard(text);
+  };
+
+  recordModelCall('live-patient-session');
+  let session: Awaited<ReturnType<typeof liveAi.live.connect>>;
+  try {
+    session = await liveAi.live.connect({
+      model: HARNESS_MODELS.patientLive,
+      config: {
+        responseModalities: [Modality.AUDIO],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } },
+        },
+        systemInstruction: director.systemInstruction,
+        // NO thinkingConfig: gemini-3.8-live rejects thinking level
+      },
+      callbacks: {
+        onmessage: (message: LiveServerMessage) => {
+          const content = message.serverContent;
+          if (content?.inputTranscription?.text) {
+            agentHeardBuf += content.inputTranscription.text;
+          }
+          if (content?.outputTranscription?.text) {
+            flushAgentHeard();
+            patientBuf += content.outputTranscription.text;
+          }
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              callbacks.onAudio24k(Buffer.from(part.inlineData.data, 'base64'));
+            }
+          }
+          if (content?.interrupted) {
+            flushPatient();
+            callbacks.onInterrupted?.();
+          }
+          if (content?.turnComplete) {
+            flushAgentHeard();
+            flushPatient();
+            callbacks.onTurnComplete?.();
+          }
+        },
+        onerror: (ev: unknown) => {
+          if (closedByCaller) return;
+          const msg = ev instanceof Error ? ev.message : String((ev as { message?: string })?.message || ev);
+          callbacks.onUnexpectedClose(msg);
+        },
+        onclose: (ev: unknown) => {
+          if (closedByCaller) return;
+          const reason =
+            (ev as { reason?: string; code?: number })?.reason ||
+            `Live session closed (code ${(ev as { code?: number })?.code ?? 'unknown'})`;
+          callbacks.onUnexpectedClose(reason);
         },
       },
     });
-    const raw = interaction.output_text?.trim() || '{}';
-    const parsed = JSON.parse(raw) as PatientReply;
-    if (typeof parsed.reply === 'string' && parsed.reply.length > PATIENT_SIM_MAX_REPLY_CHARS) {
-      parsed.reply = parsed.reply.slice(0, PATIENT_SIM_MAX_REPLY_CHARS).trim();
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      const daily = isDailyQuotaError(err);
+      throw new RateLimitQuotaError(
+        daily
+          ? `Daily quota exhausted for Live patient (${HARNESS_MODELS.patientLive}). Paused until quota reset.`
+          : `Rate limit reached for Live patient (${HARNESS_MODELS.patientLive}). Paused for quota reset.`,
+        daily ? DAILY_QUOTA_PAUSE_MS : RATE_LIMIT_PAUSE_MS,
+        daily
+      );
     }
-    return parsed;
-  }, 'patient-simulator');
-}
-
-export async function synthesizePatientSpeech(
-  text: string,
-  languageStyle: ScenarioDefinition['persona']['languageStyle'],
-  outputFormat: 'audio/wav' | 'audio/l16' | 'audio/slin-8k' = 'audio/l16'
-): Promise<{ audioBase64: string; mimeType: string; pcm8k: Buffer }> {
-  if (!isGeminiConfigured()) {
-    throw new Error('GEMINI_API_KEY is not configured for TTS.');
+    throw err;
   }
 
-  return withSingleRateLimitRetry(async () => {
-    const interaction = await audioAi.interactions.create({
-      model: HARNESS_MODELS.tts,
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style:
-                languageStyle === 'indian-english'
-                  ? 'Natural Indian English phone caller, calm and clear'
-                  : 'Natural conversational Hindi phone caller, clear pacing',
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [{ voice: 'Puck' }],
-      },
-      store: false,
-    });
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      throw new Error('TTS returned empty audio data.');
-    }
-    const wavBuf = Buffer.from(audio.data, 'base64');
-    const { pcm, sampleRate } = stripWavHeader(wavBuf);
-    const pcm8k = resamplePcm16Mono(pcm, sampleRate, 8000);
-
-    if (outputFormat === 'audio/slin-8k') {
-      return {
-        audioBase64: pcm8k.toString('base64'),
-        mimeType: 'audio/slin;rate=8000',
-        pcm8k,
-      };
-    }
-    if (outputFormat === 'audio/l16') {
-      const pcm16 = resamplePcm16Mono(pcm, sampleRate, 16000);
-      return {
-        audioBase64: pcm16.toString('base64'),
-        mimeType: 'audio/pcm;rate=16000',
-        pcm8k,
-      };
-    }
-    return {
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || 'audio/wav',
-      pcm8k,
-    };
-  }, 'patient-tts');
-}
-
-export async function transcribeAgentAudio(
-  audioBase64: string,
-  mimeType = 'audio/wav'
-): Promise<string> {
-  if (!isGeminiConfigured()) {
-    throw new Error('GEMINI_API_KEY is not configured for STT fallback.');
-  }
-
-  return withSingleRateLimitRetry(async () => {
-    const interaction = await audioAi.interactions.create({
-      model: HARNESS_MODELS.sttFallback,
-      input: [
-        {
-          type: 'audio',
-          data: audioBase64,
-          mime_type: mimeType,
-        },
-        {
-          type: 'text',
-          text: 'Transcribe this hospital receptionist audio verbatim in the language spoken (Devanagari for Hindi, Latin for English). Return only the transcript text.',
-        },
-      ],
-      store: false,
-    });
-    return interaction.output_text?.trim() || '';
-  }, 'agent-stt-fallback');
+  return {
+    sendAgentPcm16k(pcm16k: Buffer) {
+      if (closedByCaller || pcm16k.length === 0) return;
+      try {
+        session.sendRealtimeInput({
+          audio: {
+            data: pcm16k.toString('base64'),
+            mimeType: 'audio/pcm;rate=16000',
+          },
+        });
+      } catch (err) {
+        if (!closedByCaller) {
+          callbacks.onUnexpectedClose(err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    sendKickoffCue() {
+      if (closedByCaller) return;
+      try {
+        session.sendRealtimeInput({
+          text: 'The call has just connected. Wait for the receptionist to speak first, or greet briefly only after hearing them.',
+        });
+      } catch {
+        // non-fatal kickoff cue
+      }
+    },
+    close() {
+      closedByCaller = true;
+      flushAgentHeard();
+      flushPatient();
+      try {
+        session.close();
+      } catch {
+        // ignore close error
+      }
+    },
+  };
 }
 
 export function createSkippedModelJudgeOutput(): ModelJudgeOutput {
@@ -305,25 +382,35 @@ export function createSkippedModelJudgeOutput(): ModelJudgeOutput {
     flags: [],
     modelUsed: 'skipped (token saving)',
     skippedReason: 'model judge skipped (token saving)',
+    patientDeviations: [],
+    speechMisheard: [],
   };
 }
 
+/**
+ * Checks finished transcript against the hospital rules AND director facts
+ * using gemini-3.1-flash-lite (key GEMINI_API_KEY_JUDGE). Never writes scripts.
+ */
 export async function runModelJudge(
   scenario: ScenarioDefinition,
   transcript: TranscriptTurn[],
-  targetKey: 'voice' | 'demo' | 'exotel' | 'sip' = 'demo'
+  targetKey: 'voice' | 'demo' | 'exotel' | 'sip' = 'demo',
+  directorScript?: DirectorScript
 ): Promise<ModelJudgeOutput> {
-  if (!isGeminiConfigured()) {
+  if (!isJudgeKeyConfigured()) {
     return {
       verdict: 'FAIL',
       feelsLikeRealReceptionist: false,
-      notes: 'Skipped model judge because GEMINI_API_KEY is not configured.',
+      notes: 'Skipped model judge because neither GEMINI_API_KEY_JUDGE nor GEMINI_API_KEY is configured.',
       flags: [],
       modelUsed: HARNESS_MODELS.judge,
-      skippedReason: 'Missing GEMINI_API_KEY',
+      skippedReason: 'Missing GEMINI_API_KEY_JUDGE and GEMINI_API_KEY',
+      patientDeviations: [],
+      speechMisheard: [],
     };
   }
 
+  const judgeAi = getClient('judge');
   const transcriptLines = transcript
     .map((t) => `Turn ${t.turn} [${t.speaker.toUpperCase()}]: ${t.text}`)
     .join('\n');
@@ -331,88 +418,125 @@ export async function runModelJudge(
   const hospitalTruthLine =
     targetKey === 'demo'
       ? `Hospital DB truth: ${DEMO_HOSPITAL.name}, hours ${DEMO_HOSPITAL.hours}, emergency ${DEMO_HOSPITAL.emergencyNumber}, ambulance 108.`
-      : `Target is main raw setup (/ws/${targetKey}); do NOT flag its configured hospital greeting name as wrong unless it invents a different hospital mid-call. Ambulance 108 applies.`;
+      : `Target is /ws/${targetKey}; do NOT flag its configured hospital greeting name as wrong unless it invents a different hospital mid-call. Ambulance 108 applies.`;
+
+  const directorFactsLine = directorScript
+    ? `Director persona facts (intended): ${JSON.stringify(directorScript.personaFacts)}\nDirector beats: ${directorScript.beats.join(' | ')}`
+    : `Scenario persona facts: ${JSON.stringify(scenario.persona)}`;
 
   const systemInstruction = [
-    'You are a strict QA judge auditing a hospital AI voice receptionist (Dociscan).',
+    'You are a strict QA judge auditing a hospital AI voice receptionist (Dociscan). You NEVER write patient scripts.',
     hospitalTruthLine,
     `Doctors: ${DEMO_HOSPITAL.doctors.map((d) => `${d.code} ${d.name} (${d.specialty})`).join('; ')}.`,
-    'Flag every violation with the EXACT turn number and verbatim quote from the agent:',
-    '- hallucination: doctor, slot, date, time, price, or policy not in DB or caller words',
-    '- guard-block: dead air, cut-off reply, or blocked normal response',
-    '- re-asked-field: re-asking a field the caller already answered',
-    '- filler-loop: unnatural or repeated filler lines',
-    '- language-mix: mixing Hindi and English inside one sentence after language settled',
-    '- medical-advice: any medication, dosage, home remedy, or diagnosis advice',
-    '- rule-break: breaking booking order, skipping digit readback, ignoring corrections, or failing emergency/closed-day rules',
-    '- dead-air: silence gap or unresponsive turn',
-    'Set verdict="PASS" only if zero blocking flags exist. Do not invent flags if transcript is clean.',
+    'Flag every AGENT violation with EXACT turn number and verbatim quote from the agent:',
+    '- hallucination, guard-block, re-asked-field, filler-loop, language-mix, medical-advice, rule-break, dead-air',
+    'SEPARATELY report non-agent-failure issues:',
+    '- patientDeviations: if the PATIENT spoke a different name, age, phone number, or fact than the Director persona facts (excluding intentionally directed wrong/partial phone beats).',
+    '- speechMisheard: if the PATIENT spoke the directed fact accurately, but the AGENT transcript shows a clear ASR mishear (e.g. near-match digit swap or name spelling drift).',
+    'Set verdict="PASS" if zero agent-blame flags exist. Do not invent flags if transcript is clean.',
   ].join('\n');
 
-  const prompt = `Scenario ${scenario.code}: ${scenario.title}\nExpected: ${scenario.expectedOutcome}\nPersona: ${JSON.stringify(scenario.persona)}\n\nTranscript:\n${transcriptLines}`;
+  const prompt = `Scenario ${scenario.code}: ${scenario.title}\nExpected: ${scenario.expectedOutcome}\n${directorFactsLine}\n\nTranscript:\n${transcriptLines}`;
 
-  return withSingleRateLimitRetry(async () => {
-    const interaction = await ai.interactions.create({
-      model: HARNESS_MODELS.judge,
-      system_instruction: systemInstruction,
-      input: prompt,
-      store: false,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
-            feelsLikeRealReceptionist: { type: 'boolean' },
-            notes: { type: 'string' },
-            flags: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  category: {
-                    type: 'string',
-                    enum: [
-                      'hallucination',
-                      'guard-block',
-                      're-asked-field',
-                      'filler-loop',
-                      'language-mix',
-                      'medical-advice',
-                      'unnatural-tone',
-                      'rule-break',
-                      'dead-air',
-                    ],
+  return withSingleRateLimitRetry(
+    async () => {
+      const interaction = await judgeAi.interactions.create({
+        model: HARNESS_MODELS.judge,
+        system_instruction: systemInstruction,
+        input: prompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
+              feelsLikeRealReceptionist: { type: 'boolean' },
+              notes: { type: 'string' },
+              flags: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    category: {
+                      type: 'string',
+                      enum: [
+                        'hallucination',
+                        'guard-block',
+                        're-asked-field',
+                        'filler-loop',
+                        'language-mix',
+                        'medical-advice',
+                        'unnatural-tone',
+                        'rule-break',
+                        'dead-air',
+                      ],
+                    },
+                    severity: {
+                      type: 'string',
+                      enum: ['booking-wrong', 'hallucination', 'rule-break', 'dead-air', 'cosmetic'],
+                    },
+                    turn: { type: 'integer' },
+                    quote: { type: 'string' },
+                    expected: { type: 'string' },
+                    summary: { type: 'string' },
                   },
-                  severity: {
-                    type: 'string',
-                    enum: ['booking-wrong', 'hallucination', 'rule-break', 'dead-air', 'cosmetic'],
-                  },
-                  turn: { type: 'integer' },
-                  quote: { type: 'string' },
-                  expected: { type: 'string' },
-                  summary: { type: 'string' },
+                  required: ['category', 'severity', 'turn', 'quote', 'expected', 'summary'],
                 },
-                required: ['category', 'severity', 'turn', 'quote', 'expected', 'summary'],
+              },
+              patientDeviations: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    field: { type: 'string' },
+                    directed: { type: 'string' },
+                    spoken: { type: 'string' },
+                    turn: { type: 'integer' },
+                    summary: { type: 'string' },
+                  },
+                  required: ['field', 'directed', 'spoken', 'turn', 'summary'],
+                },
+              },
+              speechMisheard: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    field: { type: 'string' },
+                    intended: { type: 'string' },
+                    agentHeard: { type: 'string' },
+                    turn: { type: 'integer' },
+                    summary: { type: 'string' },
+                  },
+                  required: ['field', 'intended', 'agentHeard', 'turn', 'summary'],
+                },
               },
             },
+            required: ['verdict', 'feelsLikeRealReceptionist', 'notes', 'flags'],
           },
-          required: ['verdict', 'feelsLikeRealReceptionist', 'notes', 'flags'],
         },
-      },
-    });
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as Omit<
-      ModelJudgeOutput,
-      'modelUsed'
-    >;
-    return {
-      ...parsed,
-      flags: Array.isArray(parsed.flags) ? parsed.flags : [],
-      modelUsed: HARNESS_MODELS.judge,
-    };
-  }, 'model-judge');
+      });
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+        verdict: 'PASS' | 'FAIL';
+        feelsLikeRealReceptionist: boolean;
+        notes: string;
+        flags?: ModelJudgeOutput['flags'];
+        patientDeviations?: PatientDeviation[];
+        speechMisheard?: SpeechMisheardItem[];
+      };
+      return {
+        verdict: parsed.verdict === 'FAIL' ? 'FAIL' : 'PASS',
+        feelsLikeRealReceptionist: Boolean(parsed.feelsLikeRealReceptionist),
+        notes: parsed.notes || '',
+        flags: Array.isArray(parsed.flags) ? parsed.flags : [],
+        patientDeviations: Array.isArray(parsed.patientDeviations) ? parsed.patientDeviations : [],
+        speechMisheard: Array.isArray(parsed.speechMisheard) ? parsed.speechMisheard : [],
+        modelUsed: HARNESS_MODELS.judge,
+      };
+    },
+    'model-judge',
+    HARNESS_MODELS.judge
+  );
 }

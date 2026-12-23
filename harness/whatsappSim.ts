@@ -289,13 +289,13 @@ export function runWhatsAppSubTest(
   if (scenario.whatsappSubTest === 'doctor-late-absent') {
     const { appt } = createTrackedMockBooking(runId, targetKey, scenario);
     createdIds.push(appt.appointmentId);
-    const optOutPhone = scenario.persona.alternatePhone || '9000020120';
+    const optOutPhone = scenario.persona.alternatePhone || '9453719285';
     setOptOut(optOutPhone);
     const optedOutScenario: ScenarioDefinition = {
       ...scenario,
       persona: {
         ...scenario.persona,
-        name: 'Test OptedOut Patient',
+        name: 'Dinesh Rawat',
         phone: optOutPhone,
         time24: '15:00',
       },

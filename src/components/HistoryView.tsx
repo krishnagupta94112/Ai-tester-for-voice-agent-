@@ -225,7 +225,14 @@ export function HistoryView({
                       <td className="px-6 py-3 font-mono text-xs font-medium text-slate-900 whitespace-nowrap">
                         {res.scenarioCode}
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-800">{res.scenarioTitle}</td>
+                      <td className="px-4 py-3 text-xs text-slate-800">
+                        <div>{res.scenarioTitle}</div>
+                        {res.scriptId && (
+                          <div className="font-mono text-[11px] text-slate-400 mt-0.5">
+                            {res.scriptId}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-xs font-mono text-slate-500 whitespace-nowrap">
                         {res.targetKey === 'exotel'
                           ? 'Exotel simulation'
@@ -234,19 +241,33 @@ export function HistoryView({
                             : res.transportMode}
                       </td>
                       <td className="px-4 py-3 text-xs font-medium whitespace-nowrap">
-                        <span
+                        <div
                           className={
                             res.status === 'PASS'
                               ? 'text-emerald-700'
                               : res.status === 'FAIL'
                                 ? 'text-red-700'
-                                : res.status === 'STOPPED'
+                                : res.status === 'STOPPED' || res.patientSessionLost
                                   ? 'text-amber-800'
                                   : 'text-amber-700'
                           }
                         >
-                          {res.stoppedByOwner ? 'STOPPED (owner)' : res.status}
-                        </span>
+                          {res.stoppedByOwner
+                            ? 'STOPPED (owner)'
+                            : res.patientSessionLost
+                              ? 'session-lost'
+                              : res.status}
+                        </div>
+                        {(res.patientDeviation || res.speechMisheard) && (
+                          <div className="text-[10px] font-normal text-slate-500 mt-0.5">
+                            {[
+                              res.patientDeviation ? 'patient-deviation' : '',
+                              res.speechMisheard ? 'speech-misheard' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs font-mono tabular-nums text-right text-slate-700">
                         {res.bugs.length}

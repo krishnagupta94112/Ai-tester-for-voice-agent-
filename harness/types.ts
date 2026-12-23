@@ -113,7 +113,75 @@ export interface TranscriptTurn {
   timestampMs: number;
   gapBeforeMs?: number;
   audioCaptured?: boolean;
-  transcriptSource?: 'ws-event' | 'stt-fallback' | 'tts-input' | 'system-event';
+  transcriptSource?:
+    | 'ws-event'
+    | 'live-patient-output'
+    | 'live-patient-input'
+    | 'system-event';
+}
+
+export interface DirectorPersonaFacts {
+  name: string;
+  age: number;
+  phone: string;
+  partialPhone?: string;
+  problem: string;
+  departmentOrDoctor: string;
+  dateLabel: string;
+  timeLabel: string;
+  language: string;
+  correctedName?: string;
+  alternateDoctorRequest?: string;
+  isThirdPartyFor?: string;
+}
+
+export interface DirectorScript {
+  scriptId: string;
+  source: 'fixed' | 'randomized';
+  comboKey: string;
+  personaFacts: DirectorPersonaFacts;
+  beats: string[];
+  hardRules: string[];
+  systemInstruction: string;
+  modelUsed?: string;
+}
+
+export interface PatientDeviation {
+  field: string;
+  directed: string;
+  spoken: string;
+  turn: number;
+  summary: string;
+}
+
+export interface SpeechMisheardItem {
+  field: string;
+  intended: string;
+  agentHeard: string;
+  turn: number;
+  summary: string;
+}
+
+export type RoleKeyState = 'set' | 'fallback' | 'not-set';
+
+export interface RoleKeyStatus {
+  speech: RoleKeyState;
+  simulator: RoleKeyState;
+  judge: RoleKeyState;
+}
+
+export interface RoleRequestCounters {
+  scriptRequests: number;
+  judgeRequests: number;
+  liveSessions: number;
+}
+
+export interface LiveSessionQuotaStatus {
+  dayUtc: string;
+  sessionsUsedToday: number;
+  dailyCap: number | null;
+  remaining: number | null;
+  capReached: boolean;
 }
 
 export interface SavedAppointmentRecord {
@@ -190,6 +258,8 @@ export interface ModelJudgeOutput {
   flags: JudgeFlag[];
   modelUsed: string;
   skippedReason?: string;
+  patientDeviations?: PatientDeviation[];
+  speechMisheard?: SpeechMisheardItem[];
 }
 
 export interface BugRecord {
@@ -238,6 +308,8 @@ export interface LiveCallState {
   transcript: TranscriptTurn[];
   extractedFields: LiveExtractedFields;
   midCallFlags: MidCallFlag[];
+  directorScript?: DirectorScript;
+  sipTelemetry?: SipCallTelemetry;
   phase: 'connecting' | 'in-call' | 'judging' | 'saving';
 }
 
@@ -254,6 +326,8 @@ export interface SipCallTelemetry {
   callerUri: string;
   calleeUri: string;
   negotiatedCodec: 'PCMU' | 'PCMA' | 'unknown';
+  localSipPort?: number | null;
+  localRtpPort?: number | null;
   agentRtpPort: number | null;
   agentRtpPortInRange: boolean;
   packetsSent: number;
@@ -263,6 +337,35 @@ export interface SipCallTelemetry {
   answerHadIceLite?: boolean;
   answerHadRtcpMux?: boolean;
   candidatesCount?: number;
+}
+
+export interface AudioSampleRateLog {
+  transport: 'live-ws' | 'exotel-sim-ws' | 'sip-rtp';
+  patientLiveOutHz: number;
+  patientSentToAgentHz: number;
+  agentOutHz: number;
+  agentFedToLiveHz: number;
+  chunkMs: number;
+  chunkBytesOutbound: number;
+}
+
+export interface AudioTimingMetrics {
+  framesSent: number;
+  meanInterFrameGapMs: number;
+  maxInterFrameGapMs: number;
+  gapsOver250MsCount: number;
+  bufferUnderruns: number;
+  midUtteranceSilenceFrames: number;
+  patientAudioMsDropped: number;
+  patientStallsOver1sCount: number;
+  turnStartToFirstAudioMs: number[];
+  intraUtteranceGapsOver1s: number[];
+}
+
+export interface TransportCloseInfo {
+  initiatedBy: 'harness' | 'agent' | 'network' | 'owner';
+  code: number | null;
+  reason: string;
 }
 
 export interface ScenarioRunResult {
@@ -284,6 +387,13 @@ export interface ScenarioRunResult {
   transcript: TranscriptTurn[];
   ruleChecks: RuleCheckResult[];
   modelJudge: ModelJudgeOutput;
+  judgeRuleConflict?: boolean;
+  agentSessionId?: string;
+  audioSampleRates?: AudioSampleRateLog;
+  audioTimingMetrics?: AudioTimingMetrics;
+  transportCloseInfo?: TransportCloseInfo;
+  spokenAppointmentId?: string;
+  agentCapturedDetails?: Record<string, unknown>;
   savedAppointment?: SavedAppointmentRecord | null;
   createdAppointmentIds: string[];
   whatsappLogs: WhatsAppMessageLog[];
@@ -297,6 +407,13 @@ export interface ScenarioRunResult {
   midCallFlags?: MidCallFlag[];
   extractedFields?: LiveExtractedFields;
   stoppedByOwner?: boolean;
+  scriptId?: string;
+  directorScript?: DirectorScript;
+  patientDeviation?: boolean;
+  patientDeviations?: PatientDeviation[];
+  speechMisheard?: boolean;
+  speechMisheardItems?: SpeechMisheardItem[];
+  patientSessionLost?: boolean;
   bugs: BugRecord[];
   startedAt: string;
   finishedAt: string;
@@ -317,16 +434,19 @@ export interface RunSummary {
   errored: number;
   stoppedCount?: number;
   modelCallsCount?: number;
+  roleCounters?: RoleRequestCounters;
+  deviationCount?: number;
+  misheardCount?: number;
+  sessionLostCount?: number;
   status: 'running' | 'completed' | 'stopped' | 'paused-quota' | 'failed';
   startedAt: string;
   finishedAt?: string;
   durationMs: number;
   reportDir?: string;
   modelsUsed: {
-    simulator: string;
+    patientLive: string;
+    scriptGenerator: string;
     judge: string;
-    tts: string;
-    sttFallback: string;
   };
   limitations: string[];
 }
@@ -376,6 +496,16 @@ export interface RunnerStateSnapshot {
   trackedTestRecordCount: number;
   lastError: string | null;
   stopRequested: boolean;
+  patientModel: string;
+  roleKeys: RoleKeyStatus;
+  roleCounters: RoleRequestCounters;
+  liveSessionQuota: LiveSessionQuotaStatus;
+  runDeviations: number;
+  runMisheard: number;
+  runSessionLost: number;
+  allTimeDeviations: number;
+  allTimeMisheard: number;
+  allTimeSessionLost: number;
   liveCall: LiveCallState | null;
 }
 

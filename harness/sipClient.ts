@@ -1,13 +1,15 @@
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import os from 'node:os';
-import { buildMixedCallWav, EXOTEL_SAMPLE_RATE, type AudioSegment } from './audio';
+import { buildMixedCallWav, EXOTEL_SAMPLE_RATE, resamplePcm16Mono, type AudioSegment } from './audio';
 import {
   ALLOWED_SIP_CALLEE,
   ALLOWED_SIP_CALLER,
   ALLOWED_SIP_CALLER_USER,
+  getHarnessRtpPortRange,
+  getHarnessSipPortConfig,
+  HARNESS_SIP_PORT_MAX_RETRIES,
   MAX_CALL_DURATION_MS,
-  MIN_PATIENT_TURN_GAP_MS,
   SIP_REGISTRAR_HOST,
   SIP_REGISTRAR_PORT,
   SIP_RTP_PORT_MAX,
@@ -15,6 +17,7 @@ import {
   TARGET_DISPLAY_LABELS,
   validateSipCalleeUri,
 } from './config';
+import { buildFixedDirectorScript } from './director';
 import {
   buildRtpPacket,
   decodeG711ToPcm16,
@@ -25,10 +28,9 @@ import {
   SIP_FRAME_SAMPLES,
 } from './g711';
 import {
-  generatePatientTurn,
-  isGeminiConfigured,
-  synthesizePatientSpeech,
-  transcribeAgentAudio,
+  connectDirectedLivePatient,
+  isSpeechKeyConfigured,
+  type LivePatientSessionHandle,
 } from './gemini';
 import { evaluateMidCallFlags, extractFieldsFromTranscript } from './liveTracker';
 import {
@@ -38,6 +40,8 @@ import {
   parseSipAnswerSdp,
 } from './sdp';
 import type {
+  AudioSampleRateLog,
+  DirectorScript,
   LiveCallState,
   MidCallFlag,
   SavedAppointmentRecord,
@@ -58,12 +62,15 @@ export interface SipCallOutcome {
   maxGapMs: number;
   hangupLatencyMs?: number;
   errorMessage?: string;
-  usedSttFallback: boolean;
   mixedWavBuffer: Buffer | null;
   sipTelemetry: SipCallTelemetry;
   midCallFlags: MidCallFlag[];
   extractedFields: LiveCallState['extractedFields'];
   stoppedByOwner?: boolean;
+  scriptId: string;
+  directorScript: DirectorScript;
+  patientSessionLost?: boolean;
+  audioSampleRates?: AudioSampleRateLog;
 }
 
 interface SipMessage {
@@ -114,25 +121,6 @@ function getLocalAdvertisedIp(): string {
   return '127.0.0.1';
 }
 
-function pcmChunksToWavBase64(chunks: Buffer[], sampleRate = 8000): string {
-  const data = Buffer.concat(chunks);
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + data.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(data.length, 40);
-  return Buffer.concat([header, data]).toString('base64');
-}
-
 function makeBranch(): string {
   return `z9hG4bK-${crypto.randomBytes(8).toString('hex')}`;
 }
@@ -141,15 +129,114 @@ function makeTag(): string {
   return crypto.randomBytes(6).toString('hex');
 }
 
-function bindUdp(socket: dgram.Socket): Promise<number> {
+export const SIP_NO_RTP_TIMEOUT_MS = 10_000;
+
+export function selectEvenPorts(minPort: number, maxPort: number): number[] {
+  const ports: number[] = [];
+  const start = Math.max(1, Math.ceil(minPort));
+  const end = Math.min(65535, Math.floor(maxPort));
+  const firstEven = start % 2 === 0 ? start : start + 1;
+  for (let p = firstEven; p <= end; p += 2) {
+    ports.push(p);
+  }
+  return ports;
+}
+
+export function selectSipCandidatePorts(
+  basePort: number,
+  maxRetries = HARNESS_SIP_PORT_MAX_RETRIES
+): number[] {
+  const ports: number[] = [];
+  const start = Math.max(1, Math.floor(basePort));
+  const count = Math.max(0, Math.floor(maxRetries));
+  for (let offset = 0; offset <= count; offset += 1) {
+    const p = start + offset;
+    if (p > 65535) break;
+    ports.push(p);
+  }
+  return ports;
+}
+
+function isAddrInUseError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { code?: unknown }).code === 'EADDRINUSE';
+}
+
+export async function bindFirstAvailablePort<T>(
+  candidatePorts: number[],
+  tryBind: (port: number) => Promise<T>,
+  label: string
+): Promise<{ port: number; resource: T }> {
+  if (candidatePorts.length === 0) {
+    throw new Error(`No candidate UDP ports available for ${label}.`);
+  }
+  let lastErr: unknown = null;
+  for (const port of candidatePorts) {
+    try {
+      const resource = await tryBind(port);
+      return { port, resource };
+    } catch (err) {
+      if (isAddrInUseError(err)) {
+        lastErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  const first = candidatePorts[0];
+  const last = candidatePorts[candidatePorts.length - 1];
+  const reason = lastErr instanceof Error ? lastErr.message : 'EADDRINUSE';
+  throw new Error(
+    `Failed to bind ${label}: all ${candidatePorts.length} candidate UDP port(s) in ${first}-${last} are in use (${reason}).`
+  );
+}
+
+function bindSingleUdpSocket(port: number): Promise<dgram.Socket> {
   return new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(0, '0.0.0.0', () => {
-      socket.removeListener('error', reject);
-      const addr = socket.address();
-      resolve(typeof addr === 'string' ? 0 : addr.port);
+    const socket = dgram.createSocket('udp4');
+    const onError = (err: Error) => {
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+    socket.once('error', onError);
+    socket.bind(port, '0.0.0.0', () => {
+      socket.removeListener('error', onError);
+      resolve(socket);
     });
   });
+}
+
+export async function bindSipUdpSocket(
+  basePort: number,
+  maxRetries = HARNESS_SIP_PORT_MAX_RETRIES,
+  tryBind: (port: number) => Promise<dgram.Socket> = bindSingleUdpSocket
+): Promise<{ socket: dgram.Socket; port: number }> {
+  const candidates = selectSipCandidatePorts(basePort, maxRetries);
+  const { port, resource } = await bindFirstAvailablePort(candidates, tryBind, 'harness SIP UDP socket');
+  return { socket: resource, port };
+}
+
+export async function bindRtpUdpSocket(
+  minPort: number,
+  maxPort: number,
+  tryBind: (port: number) => Promise<dgram.Socket> = bindSingleUdpSocket
+): Promise<{ socket: dgram.Socket; port: number }> {
+  const candidates = selectEvenPorts(minPort, maxPort);
+  if (candidates.length === 0) {
+    throw new Error(
+      `Failed to bind harness RTP UDP socket: no even UDP port exists in configured range ${minPort}-${maxPort}.`
+    );
+  }
+  const { port, resource } = await bindFirstAvailablePort(
+    candidates,
+    tryBind,
+    'harness RTP UDP socket (even ports)'
+  );
+  return { socket: resource, port };
 }
 
 function sendUdp(socket: dgram.Socket, payload: string | Buffer, host: string, port: number): Promise<void> {
@@ -164,12 +251,14 @@ function sendUdp(socket: dgram.Socket, payload: string | Buffer, host: string, p
 
 /**
  * Places a real SIP call over UDP + G.711 RTP strictly from
- * krishnagupta941127@sip.linphone.org to sip:krishnagupta94112@sip.linphone.org.
+ * krishnagupta941127@sip.linphone.org to sip:krishnagupta94112@sip.linphone.org,
+ * bridged directly to a single directed gemini-3.8-live patient session.
  * Credentials are read exclusively from process.env.SIP_CALLER_PASSWORD and never logged.
  */
 export async function executeSipCall(
   scenario: ScenarioDefinition,
   options?: {
+    directorScript?: DirectorScript;
     iceMode?: SipIceMode;
     onLiveUpdate?: (live: LiveCallState) => void;
     calleeOverrideForSafetyTest?: string;
@@ -179,6 +268,7 @@ export async function executeSipCall(
   const iceMode: SipIceMode = options?.iceMode === 'plain' ? 'plain' : 'ice';
   const calleeUri = options?.calleeOverrideForSafetyTest ?? ALLOWED_SIP_CALLEE;
   validateSipCalleeUri(calleeUri);
+  const directorScript = options?.directorScript ?? buildFixedDirectorScript(scenario);
 
   const startTime = Date.now();
   const startedAt = new Date(startTime).toISOString();
@@ -187,13 +277,30 @@ export async function executeSipCall(
   let maxGapMs = 0;
   let lastEventTime = startTime;
   let emergencyDetected = false;
-  let usedSttFallback = false;
+  let patientSessionLost = false;
+  let patientSessionLostReason = '';
+  let callEnding = false;
+  let stoppedByOwner = false;
+  let lastAgentRtpAt = 0;
+  let inboundSilenceTimer: ReturnType<typeof setInterval> | null = null;
+
+  const audioSampleRates: AudioSampleRateLog = {
+    transport: 'sip-rtp',
+    patientLiveOutHz: 24000,
+    patientSentToAgentHz: EXOTEL_SAMPLE_RATE,
+    agentOutHz: EXOTEL_SAMPLE_RATE,
+    agentFedToLiveHz: 16000,
+    chunkMs: 20,
+    chunkBytesOutbound: 160, // 160 G.711 bytes = 20ms at 8kHz
+  };
 
   const telemetry: SipCallTelemetry = {
     iceMode,
     callerUri: ALLOWED_SIP_CALLER,
     calleeUri: ALLOWED_SIP_CALLEE,
     negotiatedCodec: 'unknown',
+    localSipPort: null,
+    localRtpPort: null,
     agentRtpPort: null,
     agentRtpPortInRange: false,
     packetsSent: 0,
@@ -216,6 +323,8 @@ export async function executeSipCall(
       transcript: [...transcript],
       extractedFields: extractFieldsFromTranscript(transcript, scenario),
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
+      directorScript,
+      sipTelemetry: { ...telemetry },
       phase,
     });
   };
@@ -225,6 +334,8 @@ export async function executeSipCall(
     text: string,
     transcriptSource: TranscriptTurn['transcriptSource']
   ) => {
+    const clean = text.trim();
+    if (!clean) return;
     const now = Date.now();
     const gap = Math.max(0, now - lastEventTime);
     if (speaker === 'agent' && transcript.some((t) => t.speaker === 'patient')) {
@@ -234,7 +345,7 @@ export async function executeSipCall(
     transcript.push({
       turn: transcript.length + 1,
       speaker,
-      text: text.trim(),
+      text: clean,
       timestampMs: now - startTime,
       gapBeforeMs: speaker === 'agent' ? gap : undefined,
       transcriptSource,
@@ -259,22 +370,54 @@ export async function executeSipCall(
       emergencyDetected: false,
       maxGapMs: 0,
       errorMessage: msg,
-      usedSttFallback: false,
       mixedWavBuffer: null,
       sipTelemetry: telemetry,
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
       extractedFields: extractFieldsFromTranscript(transcript, scenario),
+      scriptId: directorScript.scriptId,
+      directorScript,
     };
   }
 
-  const sipSock = dgram.createSocket('udp4');
-  const rtpSock = dgram.createSocket('udp4');
+  if (!isSpeechKeyConfigured()) {
+    const msg =
+      'Neither GEMINI_API_KEY_SPEECH nor GEMINI_API_KEY is set in server environment. Single-model Live patient requires GEMINI_API_KEY_SPEECH (or GEMINI_API_KEY fallback).';
+    pushTurn('system', msg, 'system-event');
+    return {
+      transportMode: 'unreachable',
+      transcriptSourceNote: msg,
+      transcript,
+      savedAppointment: null,
+      whatsappLogs: [],
+      emergencyDetected: false,
+      maxGapMs: 0,
+      errorMessage: msg,
+      mixedWavBuffer: null,
+      sipTelemetry: telemetry,
+      midCallFlags: evaluateMidCallFlags(transcript, scenario),
+      extractedFields: extractFieldsFromTranscript(transcript, scenario),
+      scriptId: directorScript.scriptId,
+      directorScript,
+    };
+  }
+
+  let sipSock: dgram.Socket | null = null;
+  let rtpSock: dgram.Socket | null = null;
   let remoteEndedEarly = false;
   let inviteAccepted = false;
-  let pendingAgentPcm: Buffer[] = [];
-  let pendingAgentOffsetMs = 0;
-  let rtpDebounce: ReturnType<typeof setTimeout> | null = null;
-  let rtpTurnResolver: (() => void) | null = null;
+  let noRtpFailureReason = '';
+  let noRtpTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveSession: LivePatientSessionHandle | null = null;
+  let rtpSendQueue: Promise<void> = Promise.resolve();
+  let callDoneResolver: (() => void) | null = null;
+
+  const resolveCallDone = () => {
+    if (callDoneResolver) {
+      const res = callDoneResolver;
+      callDoneResolver = null;
+      res();
+    }
+  };
 
   const waiters: Array<{
     match: (msg: SipMessage) => boolean;
@@ -315,24 +458,30 @@ export async function executeSipCall(
   let rtpTs = crypto.randomInt(0, 100000);
   const rtpSsrc = crypto.randomBytes(4).readUInt32BE(0);
 
-  const finishRtpTurnSoon = () => {
-    if (rtpDebounce) clearTimeout(rtpDebounce);
-    rtpDebounce = setTimeout(() => {
-      if (rtpTurnResolver) {
-        const res = rtpTurnResolver;
-        rtpTurnResolver = null;
-        res();
-      }
-    }, 1100);
+  const abortSignal = options?.abortSignal;
+  const onExternalAbort = () => {
+    stoppedByOwner = true;
+    callEnding = true;
+    resolveCallDone();
   };
+  abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
-    localSipPort = await bindUdp(sipSock);
-    localRtpPort = await bindUdp(rtpSock);
+    const sipCfg = getHarnessSipPortConfig();
+    const rtpRange = getHarnessRtpPortRange();
+    const boundSip = await bindSipUdpSocket(sipCfg.port, sipCfg.maxRetries);
+    sipSock = boundSip.socket;
+    localSipPort = boundSip.port;
+    telemetry.localSipPort = localSipPort;
+
+    const boundRtp = await bindRtpUdpSocket(rtpRange.min, rtpRange.max);
+    rtpSock = boundRtp.socket;
+    localRtpPort = boundRtp.port;
+    telemetry.localRtpPort = localRtpPort;
+    emitLive('connecting');
 
     sipSock.on('message', (buf) => {
       const msg = parseSipMessage(buf.toString('utf8'));
-      // Handle incoming BYE from remote agent
       if (msg.method === 'BYE') {
         if (inviteAccepted) {
           remoteEndedEarly = true;
@@ -348,12 +497,10 @@ export async function executeSipCall(
           '',
           '',
         ].join('\r\n');
-        sendUdp(sipSock, okReply, SIP_REGISTRAR_HOST, SIP_REGISTRAR_PORT).catch(() => {});
-        if (rtpTurnResolver) {
-          const res = rtpTurnResolver;
-          rtpTurnResolver = null;
-          res();
+        if (sipSock) {
+          sendUdp(sipSock, okReply, SIP_REGISTRAR_HOST, SIP_REGISTRAR_PORT).catch(() => {});
         }
+        resolveCallDone();
         return;
       }
 
@@ -372,11 +519,18 @@ export async function executeSipCall(
       if (!rtp) return;
       if (rtp.payloadType !== RTP_PT_PCMU && rtp.payloadType !== RTP_PT_PCMA) return;
       telemetry.packetsReceived += 1;
+      if (noRtpTimer) {
+        clearTimeout(noRtpTimer);
+        noRtpTimer = null;
+      }
       const codec = rtp.payloadType === RTP_PT_PCMA ? 'PCMA' : 'PCMU';
-      const pcm = decodeG711ToPcm16(rtp.payload, codec);
-      if (pendingAgentPcm.length === 0) pendingAgentOffsetMs = Date.now() - startTime;
-      pendingAgentPcm.push(pcm);
-      finishRtpTurnSoon();
+      const pcm8k = decodeG711ToPcm16(rtp.payload, codec);
+      audioSegments.push({ offsetMs: Date.now() - startTime, pcm8k });
+      if (liveSession && !callEnding && !patientSessionLost) {
+        lastAgentRtpAt = Date.now();
+        const pcm16k = resamplePcm16Mono(pcm8k, EXOTEL_SAMPLE_RATE, 16000);
+        liveSession.sendAgentPcm16k(pcm16k);
+      }
     });
 
     // 1. SIP REGISTER (with RFC 3261 Digest retry on 401/407)
@@ -543,53 +697,14 @@ export async function executeSipCall(
 
     pushTurn(
       'system',
-      `SIP call connected (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) · codec=${activeCodec} · agentRtpPort=${agentRtpPort} (${telemetry.agentRtpPortInRange ? 'in 10000–20000' : 'OUT OF RANGE'})`,
+      `SIP call connected (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) · script=${directorScript.scriptId} · codec=${activeCodec} · localSipPort=${localSipPort} · localRtpPort=${localRtpPort} · agentRtpPort=${agentRtpPort} (${telemetry.agentRtpPortInRange ? 'in 10000–20000' : 'OUT OF RANGE'})`,
       'system-event'
     );
-
-    const waitForAgentRtp = async (timeoutMs = 10_000) => {
-      pendingAgentPcm = [];
-      pendingAgentOffsetMs = Date.now() - startTime;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          rtpTurnResolver = null;
-          resolve();
-        }, timeoutMs);
-        rtpTurnResolver = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-      });
-
-      if (pendingAgentPcm.length > 0) {
-        const agentRaw = Buffer.concat(pendingAgentPcm);
-        audioSegments.push({ offsetMs: pendingAgentOffsetMs, pcm8k: agentRaw });
-        if (isGeminiConfigured()) {
-          try {
-            usedSttFallback = true;
-            const wavB64 = pcmChunksToWavBase64(pendingAgentPcm, EXOTEL_SAMPLE_RATE);
-            const text = await transcribeAgentAudio(wavB64, 'audio/wav');
-            if (text) {
-              pushTurn('agent', text, 'stt-fallback');
-              if (/108|इमरजेंसी|emergency/i.test(text) && scenario.goal === 'emergency') {
-                emergencyDetected = true;
-              }
-            }
-          } catch (err) {
-            pushTurn(
-              'system',
-              `STT fallback failed: ${err instanceof Error ? err.message : String(err)}`,
-              'system-event'
-            );
-          }
-        }
-      }
-    };
 
     const sendPatientPcmViaRtp = async (pcm8k: Buffer) => {
       const encoded = encodePcm16ToG711(pcm8k, activeCodec);
       for (let off = 0; off < encoded.length; off += SIP_FRAME_SAMPLES) {
-        if (remoteEndedEarly) break;
+        if (remoteEndedEarly || callEnding || patientSessionLost || !rtpSock) break;
         const slice = encoded.subarray(off, off + SIP_FRAME_SAMPLES);
         const packet = buildRtpPacket({
           payloadType: activePt,
@@ -606,79 +721,72 @@ export async function executeSipCall(
       }
     };
 
-    const abortSignal = options?.abortSignal;
-    const sleepAbortable = (ms: number) =>
-      new Promise<void>((resolve) => {
-        if (ms <= 0 || abortSignal?.aborted) return resolve();
-        const onAbort = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          abortSignal?.removeEventListener('abort', onAbort);
-          resolve();
-        }, ms);
-        abortSignal?.addEventListener('abort', onAbort, { once: true });
-      });
-    const onExternalAbort = () => {
-      if (rtpDebounce) clearTimeout(rtpDebounce);
-      if (rtpTurnResolver) {
-        const res = rtpTurnResolver;
-        rtpTurnResolver = null;
-        res();
-      }
-    };
-    abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
-    let lastPatientSimAt = 0;
-
-    // Wait for agent greeting RTP
-    await waitForAgentRtp(10_000);
-
-    if (scenario.goal === 'silence') {
-      const waitEnd = Date.now() + 34_000;
-      while (!remoteEndedEarly && !abortSignal?.aborted && Date.now() < waitEnd) {
-        await waitForAgentRtp(9000);
-      }
-    } else {
-      const maxTurns = 10;
-      for (let i = 1; i <= maxTurns; i += 1) {
-        if (remoteEndedEarly || abortSignal?.aborted || Date.now() - startTime >= MAX_CALL_DURATION_MS) {
-          break;
+    liveSession = await connectDirectedLivePatient(directorScript, {
+      onAudio24k: (pcm24k) => {
+        if (callEnding || remoteEndedEarly || patientSessionLost || scenario.goal === 'silence') return;
+        const pcm8k = resamplePcm16Mono(pcm24k, 24000, EXOTEL_SAMPLE_RATE);
+        audioSegments.push({ offsetMs: Date.now() - startTime, pcm8k });
+        rtpSendQueue = rtpSendQueue.then(() => sendPatientPcmViaRtp(pcm8k));
+      },
+      onPatientTranscript: (text) => {
+        if (scenario.goal === 'silence') return;
+        pushTurn('patient', text, 'live-patient-output');
+      },
+      onAgentTranscriptHeard: (text) => {
+        pushTurn('agent', text, 'live-patient-input');
+        if (/108|इमरजेंसी|emergency/i.test(text) && scenario.goal === 'emergency') {
+          emergencyDetected = true;
         }
-        if (lastPatientSimAt > 0) {
-          const elapsed = Date.now() - lastPatientSimAt;
-          if (elapsed < MIN_PATIENT_TURN_GAP_MS) {
-            await sleepAbortable(MIN_PATIENT_TURN_GAP_MS - elapsed);
-          }
-          if (remoteEndedEarly || abortSignal?.aborted) break;
-        }
-        lastPatientSimAt = Date.now();
-        const patientTurn = await generatePatientTurn(scenario, transcript, i);
-        if (abortSignal?.aborted || !patientTurn.reply?.trim()) break;
+      },
+      onUnexpectedClose: (reason) => {
+        if (callEnding || stoppedByOwner || remoteEndedEarly) return;
+        patientSessionLost = true;
+        patientSessionLostReason = reason;
+        pushTurn('system', `patient-session-lost: ${reason}`, 'system-event');
+        resolveCallDone();
+      },
+    });
 
-        const patientOffsetMs = Date.now() - startTime;
-        pushTurn('patient', patientTurn.reply, 'tts-input');
-        try {
-          const audio = await synthesizePatientSpeech(
-            patientTurn.reply,
-            scenario.persona.languageStyle,
-            'audio/slin-8k'
-          );
-          audioSegments.push({ offsetMs: patientOffsetMs, pcm8k: audio.pcm8k });
-          await sendPatientPcmViaRtp(audio.pcm8k);
-        } catch (ttsErr) {
-          pushTurn(
-            'system',
-            `TTS warning (turn ${i}): ${ttsErr instanceof Error ? ttsErr.message : String(ttsErr)}`,
-            'system-event'
-          );
+    if (scenario.goal !== 'silence') {
+      liveSession.sendKickoffCue();
+      const silentFrame16k = Buffer.alloc(3200);
+      inboundSilenceTimer = setInterval(() => {
+        if (callEnding || remoteEndedEarly || patientSessionLost || !liveSession) return;
+        if (lastAgentRtpAt > 0 && Date.now() - lastAgentRtpAt >= 150) {
+          liveSession.sendAgentPcm16k(silentFrame16k);
         }
-
-        await waitForAgentRtp(11_000);
-        if (patientTurn.done) break;
-      }
+      }, 100);
     }
 
+    // Fail fast if no agent RTP media arrives on the bound local RTP port within 10s
+    if (telemetry.packetsReceived === 0) {
+      noRtpTimer = setTimeout(() => {
+        if (!callEnding && !stoppedByOwner && telemetry.packetsReceived === 0) {
+          noRtpFailureReason = `no RTP received on local port ${localRtpPort}`;
+          resolveCallDone();
+        }
+      }, SIP_NO_RTP_TIMEOUT_MS);
+    }
+
+    const durationLimitMs = scenario.goal === 'silence' ? 34_000 : MAX_CALL_DURATION_MS;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        callDoneResolver = null;
+        resolve();
+      }, durationLimitMs);
+      callDoneResolver = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      if (remoteEndedEarly || patientSessionLost || abortSignal?.aborted) {
+        clearTimeout(timer);
+        callDoneResolver = null;
+        resolve();
+      }
+    });
+
+    callEnding = true;
+    await rtpSendQueue;
     telemetry.stayedUpUntilHangup = !remoteEndedEarly;
 
     // 4. Send clean BYE
@@ -708,25 +816,40 @@ export async function executeSipCall(
       emergencyDetected,
       maxGapMs,
       errorMessage: msg,
-      usedSttFallback,
       mixedWavBuffer:
         audioSegments.length > 0 ? buildMixedCallWav(audioSegments, Date.now() - startTime) : null,
       sipTelemetry: telemetry,
       midCallFlags: evaluateMidCallFlags(transcript, scenario),
       extractedFields: extractFieldsFromTranscript(transcript, scenario),
-      stoppedByOwner: Boolean(options?.abortSignal?.aborted),
+      stoppedByOwner,
+      scriptId: directorScript.scriptId,
+      directorScript,
+      patientSessionLost,
     };
   } finally {
-    if (rtpDebounce) clearTimeout(rtpDebounce);
+    callEnding = true;
+    if (noRtpTimer) {
+      clearTimeout(noRtpTimer);
+      noRtpTimer = null;
+    }
+    if (inboundSilenceTimer) {
+      clearInterval(inboundSilenceTimer);
+      inboundSilenceTimer = null;
+    }
+    abortSignal?.removeEventListener('abort', onExternalAbort);
+    if (liveSession) {
+      liveSession.close();
+      liveSession = null;
+    }
     for (const w of waiters) clearTimeout(w.timer);
     waiters.length = 0;
     try {
-      sipSock.close();
+      sipSock?.close();
     } catch {
       // ignore
     }
     try {
-      rtpSock.close();
+      rtpSock?.close();
     } catch {
       // ignore
     }
@@ -735,25 +858,48 @@ export async function executeSipCall(
   emitLive('judging');
   const mixedWavBuffer =
     audioSegments.length > 0 ? buildMixedCallWav(audioSegments, Date.now() - startTime) : null;
-  if (options?.abortSignal?.aborted) {
+  if (stoppedByOwner) {
     pushTurn('system', 'Stopped by owner (partial transcript saved).', 'system-event');
   }
 
+  const missingRtpReason =
+    noRtpFailureReason ||
+    (!stoppedByOwner && telemetry.packetsReceived === 0
+      ? `no RTP received on local port ${localRtpPort}`
+      : '');
+  if (missingRtpReason) {
+    pushTurn('system', `SIP media unreachable: ${missingRtpReason}`, 'system-event');
+  }
+
+  const baseNote = `SIP call (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) via ${ALLOWED_SIP_CALLEE} bridged to directed gemini-3.8-live patient: codec=${telemetry.negotiatedCodec}, rates=patientLive 24k→8kHz / agent 8k→16kHz, localSipPort=${telemetry.localSipPort}, localRtpPort=${telemetry.localRtpPort}, agentRtpPort=${telemetry.agentRtpPort}, tx=${telemetry.packetsSent}, rx=${telemetry.packetsReceived}, stayedUp=${telemetry.stayedUpUntilHangup}.`;
+
   return {
-    transportMode: 'sip-rtp',
-    transcriptSourceNote: options?.abortSignal?.aborted
-      ? `Stopped by owner — SIP call (${iceMode})`
-      : `SIP call (${iceMode === 'ice' ? 'ICE' : 'plain SDP'}) via ${ALLOWED_SIP_CALLEE}: codec=${telemetry.negotiatedCodec}, agentRtpPort=${telemetry.agentRtpPort}, tx=${telemetry.packetsSent}, rx=${telemetry.packetsReceived}, stayedUp=${telemetry.stayedUpUntilHangup}.`,
+    transportMode: missingRtpReason ? 'unreachable' : 'sip-rtp',
+    transcriptSourceNote: missingRtpReason
+      ? `SIP unreachable (${missingRtpReason}) — ${baseNote}`
+      : stoppedByOwner
+        ? `Stopped by owner — ${baseNote}`
+        : patientSessionLost
+          ? `patient-session-lost (${patientSessionLostReason}) — ${baseNote}`
+          : baseNote,
     transcript,
     savedAppointment: null,
     whatsappLogs: [],
     emergencyDetected,
     maxGapMs,
-    usedSttFallback,
+    errorMessage: missingRtpReason
+      ? missingRtpReason
+      : patientSessionLost
+        ? `patient-session-lost: ${patientSessionLostReason}`
+        : undefined,
     mixedWavBuffer,
     sipTelemetry: telemetry,
     midCallFlags: evaluateMidCallFlags(transcript, scenario),
     extractedFields: extractFieldsFromTranscript(transcript, scenario),
-    stoppedByOwner: Boolean(options?.abortSignal?.aborted),
+    stoppedByOwner,
+    scriptId: directorScript.scriptId,
+    directorScript,
+    patientSessionLost,
+    audioSampleRates,
   };
 }

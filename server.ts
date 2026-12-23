@@ -9,6 +9,7 @@ import {
   ALLOWED_TARGETS,
   DEMO_HOSPITAL,
   FREE_TIER_LIMIT_NOTES,
+  getRoleKeyStatus,
   HARNESS_MODELS,
   isSipCallerConfigured,
   resolveAllowedTarget,
@@ -18,6 +19,7 @@ import {
   claimInitialPasscode,
   createSessionToken,
   getDb,
+  getLiveSessionQuotaStatus,
   getRecurringBugs,
   getRunById,
   getScenarioResultById,
@@ -164,6 +166,8 @@ app.get('/api/meta', requireAuth, (_req, res) => {
     models: HARNESS_MODELS,
     freeTierLimits: FREE_TIER_LIMIT_NOTES,
     geminiConfigured: isGeminiConfigured(),
+    roleKeys: getRoleKeyStatus(),
+    liveSessionQuota: getLiveSessionQuotaStatus(),
     sipCallerConfigured: isSipCallerConfigured(),
   });
 });

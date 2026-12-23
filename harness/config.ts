@@ -17,6 +17,46 @@ export const SIP_REGISTRAR_PORT = 5060;
 export const SIP_RTP_PORT_MIN = 10000;
 export const SIP_RTP_PORT_MAX = 20000;
 
+export const HARNESS_DEFAULT_SIP_PORT = 5062;
+export const HARNESS_SIP_PORT_MAX_RETRIES = 10;
+export const HARNESS_DEFAULT_RTP_PORT_MIN = 21000;
+export const HARNESS_DEFAULT_RTP_PORT_MAX = 21100;
+
+function parseEnvPort(raw: string | undefined, fallback: number, name: string): number {
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    throw new Error(`Invalid ${name}="${raw}". Expected an integer port between 1 and 65535.`);
+  }
+  return parsed;
+}
+
+export function getHarnessSipPortConfig(): { port: number; maxRetries: number } {
+  return {
+    port: parseEnvPort(process.env.HARNESS_SIP_PORT, HARNESS_DEFAULT_SIP_PORT, 'HARNESS_SIP_PORT'),
+    maxRetries: HARNESS_SIP_PORT_MAX_RETRIES,
+  };
+}
+
+export function getHarnessRtpPortRange(): { min: number; max: number } {
+  const min = parseEnvPort(
+    process.env.HARNESS_RTP_PORT_MIN,
+    HARNESS_DEFAULT_RTP_PORT_MIN,
+    'HARNESS_RTP_PORT_MIN'
+  );
+  const max = parseEnvPort(
+    process.env.HARNESS_RTP_PORT_MAX,
+    HARNESS_DEFAULT_RTP_PORT_MAX,
+    'HARNESS_RTP_PORT_MAX'
+  );
+  if (min > max) {
+    throw new Error(
+      `Invalid harness RTP port range: HARNESS_RTP_PORT_MIN (${min}) > HARNESS_RTP_PORT_MAX (${max}).`
+    );
+  }
+  return { min, max };
+}
+
 export const ALLOWED_TARGETS: Record<TargetKey, TargetEndpointConfig> = {
   voice: {
     key: 'voice',
@@ -231,33 +271,84 @@ export const CATEGORY_LABELS: Record<TestCategory, string> = {
 
 export const SMOKE_SCENARIO_IDS = [1, 22, 26];
 
+export const PATIENT_PROVIDER = 'live' as const;
+
 export const HARNESS_MODELS = {
-  simulator: 'gemini-helium',
-  judge: 'gemini-helium',
-  tts: 'gemini-3.8-flash-lite-tts',
-  sttFallback: 'gemini-3.5-transcribe',
+  patientLive: 'gemini-3.8-live',
+  scriptGenerator: 'gemini-3.5-flash-lite',
+  judge: 'gemini-3.1-flash-lite',
 };
+
+export const ROLE_KEY_ENV_NAMES = {
+  speech: 'GEMINI_API_KEY_SPEECH',
+  simulator: 'GEMINI_API_KEY_SIMULATOR',
+  judge: 'GEMINI_API_KEY_JUDGE',
+} as const;
+
+function readEnvKey(name: string): string {
+  const val = process.env[name]?.trim() || '';
+  if (!val || val.startsWith('MY_GEMINI_API_KEY')) return '';
+  return val;
+}
+
+export function getRoleKeyValue(role: keyof typeof ROLE_KEY_ENV_NAMES): string {
+  const roleVal = readEnvKey(ROLE_KEY_ENV_NAMES[role]);
+  if (roleVal) return roleVal;
+  return readEnvKey('GEMINI_API_KEY');
+}
+
+export function getRoleKeyState(
+  role: keyof typeof ROLE_KEY_ENV_NAMES
+): 'set' | 'fallback' | 'not-set' {
+  if (readEnvKey(ROLE_KEY_ENV_NAMES[role])) return 'set';
+  if (readEnvKey('GEMINI_API_KEY')) return 'fallback';
+  return 'not-set';
+}
+
+export function isRoleKeyAvailable(role: keyof typeof ROLE_KEY_ENV_NAMES): boolean {
+  return getRoleKeyState(role) !== 'not-set';
+}
+
+export function getRoleKeyStatus(): {
+  speech: 'set' | 'fallback' | 'not-set';
+  simulator: 'set' | 'fallback' | 'not-set';
+  judge: 'set' | 'fallback' | 'not-set';
+} {
+  return {
+    speech: getRoleKeyState('speech'),
+    simulator: getRoleKeyState('simulator'),
+    judge: getRoleKeyState('judge'),
+  };
+}
+
+/**
+ * Verified 22 Dec 2026 (01:13 IST) on krishnagyanendra9548@gmail.com (Free tier):
+ * gemini-3.8-live: RPM Unlimited, TPM 65K, RPD Unlimited.
+ * Override with LIVE_DAILY_SESSION_CAP env var if a project's rate-limit row shows a finite RPD.
+ */
+export function getLiveDailySessionCap(): number | null {
+  const raw = process.env.LIVE_DAILY_SESSION_CAP?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.floor(parsed);
+}
 
 export const FREE_TIER_LIMIT_NOTES = [
   {
-    role: 'Patient Simulator',
-    model: HARNESS_MODELS.simulator,
-    limit: 'Free tier: rate-limited per minute/day (RPM/RPD); harness pauses on HTTP 429 and retries once after backoff.',
+    role: 'Directed Live Patient (Voice In/Out)',
+    model: HARNESS_MODELS.patientLive,
+    limit: 'Verified 22 Dec 2026 (01:13 IST): RPM Unlimited, TPM 65K, RPD Unlimited (no thinking level). Key: GEMINI_API_KEY_SPEECH.',
+  },
+  {
+    role: 'Randomized Director Script Generator',
+    model: HARNESS_MODELS.scriptGenerator,
+    limit: 'Verified 22 Dec 2026 (01:13 IST): 15 RPM, 250K TPM, 500 RPD. Exactly 1 text request per randomized call. Key: GEMINI_API_KEY_SIMULATOR.',
   },
   {
     role: 'Model Judge',
     model: HARNESS_MODELS.judge,
-    limit: 'Free tier: shares gemini-helium quota with simulator; structured JSON rubric evaluation.',
-  },
-  {
-    role: 'Patient Speech (TTS)',
-    model: HARNESS_MODELS.tts,
-    limit: 'Free tier (v1beta audio): unary WAV 24kHz mono / L16 PCM; lower RPM on free keys.',
-  },
-  {
-    role: 'Agent Audio STT Fallback',
-    model: HARNESS_MODELS.sttFallback,
-    limit: 'Free tier (v1beta audio): invoked only when target WebSocket omits transcript events.',
+    limit: 'Verified 22 Dec 2026 (01:13 IST): 15 RPM, 250K TPM, 500 RPD. Checks finished call vs director facts only. Key: GEMINI_API_KEY_JUDGE.',
   },
 ];
 

@@ -5,6 +5,7 @@ import {
   CATEGORY_LABELS,
   formatDuration,
   type AppMeta,
+  type RoleKeyState,
   type RunMode,
   type RunnerStateSnapshot,
   type RunSummary,
@@ -12,6 +13,17 @@ import {
   type TargetKey,
   type TestCategory,
 } from '../types';
+
+function getRoleKeyBadge(val?: RoleKeyState): { label: RoleKeyState; className: string } {
+  const resolved: RoleKeyState = val === 'set' || val === 'fallback' ? val : 'not-set';
+  if (resolved === 'set') {
+    return { label: 'set', className: 'font-medium text-emerald-700' };
+  }
+  if (resolved === 'fallback') {
+    return { label: 'fallback', className: 'font-medium text-amber-800' };
+  }
+  return { label: 'not-set', className: 'font-medium text-red-700' };
+}
 
 interface OverviewViewProps {
   meta: AppMeta;
@@ -527,16 +539,52 @@ export function OverviewView({
           )}
         </section>
 
-        {/* Models & Safety Disclosures */}
-        <section className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Models & Free-Tier Limits</h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              {meta.geminiConfigured
-                ? 'GEMINI_API_KEY detected on server.'
-                : 'GEMINI_API_KEY not set — voice simulator and model judge require it.'}
-            </p>
+        {/* Live Patient, Role Keys & Free-Tier Limits */}
+        <section className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-slate-900">Live Patient &amp; Role Keys</h3>
+            <div className="text-xs text-slate-600">
+              Patient model:{' '}
+              <span className="font-mono font-medium text-slate-900">
+                {state.patientModel || 'gemini-3.8-live'}
+              </span>
+            </div>
+            <div className="text-xs text-slate-600 font-mono tabular-nums">
+              Sessions today: {state.liveSessionQuota?.sessionsUsedToday ?? 0}
+              {' · '}Remaining:{' '}
+              {state.liveSessionQuota?.dailyCap === null || state.liveSessionQuota?.dailyCap === undefined
+                ? 'Unlimited'
+                : `${state.liveSessionQuota.remaining ?? 0} / ${state.liveSessionQuota.dailyCap}`}
+            </div>
+            <div className="text-xs text-slate-600 font-mono tabular-nums">
+              Dev {state.runDeviations ?? 0} · Misheard {state.runMisheard ?? 0} · Lost{' '}
+              {state.runSessionLost ?? 0}
+            </div>
+            <div className="text-xs text-slate-600 font-mono tabular-nums">
+              Scripts: {state.roleCounters?.scriptRequests ?? 0}
+              {' · '}Judge: {state.roleCounters?.judgeRequests ?? 0}
+              {' · '}Live: {state.roleCounters?.liveSessions ?? 0}
+            </div>
           </div>
+
+          <dl className="space-y-1.5 border-t border-slate-100 pt-3 text-xs">
+            {(
+              [
+                ['GEMINI_API_KEY_SPEECH', state.roleKeys?.speech ?? meta.roleKeys?.speech],
+                ['GEMINI_API_KEY_SIMULATOR', state.roleKeys?.simulator ?? meta.roleKeys?.simulator],
+                ['GEMINI_API_KEY_JUDGE', state.roleKeys?.judge ?? meta.roleKeys?.judge],
+              ] as Array<[string, RoleKeyState | undefined]>
+            ).map(([envName, roleState]) => {
+              const badge = getRoleKeyBadge(roleState);
+              return (
+                <div key={envName} className="flex items-center justify-between gap-2">
+                  <dt className="font-mono text-[11px] text-slate-600">{envName}</dt>
+                  <dd className={badge.className}>{badge.label}</dd>
+                </div>
+              );
+            })}
+          </dl>
+
           <dl className="space-y-2 border-t border-slate-100 pt-3 text-xs">
             {meta.freeTierLimits.map((item) => (
               <div key={item.role} className="space-y-0.5">

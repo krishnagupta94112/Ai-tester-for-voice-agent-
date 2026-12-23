@@ -144,6 +144,66 @@ export function LiveCallPanel({ liveCall }: LiveCallPanelProps) {
               );
             })}
           </dl>
+          {liveCall.directorScript && (
+            <div className="border-t border-slate-200 pt-3 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-semibold text-slate-900">Director Script</h4>
+                <span className="font-mono text-slate-500 truncate">
+                  {liveCall.directorScript.scriptId}
+                </span>
+              </div>
+              <div className="text-slate-600 space-y-0.5">
+                <div>
+                  <span className="text-slate-500">Persona:</span>{' '}
+                  {liveCall.directorScript.personaFacts.name},{' '}
+                  {liveCall.directorScript.personaFacts.age} ·{' '}
+                  <span className="font-mono">{liveCall.directorScript.personaFacts.phone}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Target:</span>{' '}
+                  {liveCall.directorScript.personaFacts.departmentOrDoctor} ·{' '}
+                  {liveCall.directorScript.personaFacts.dateLabel}{' '}
+                  {liveCall.directorScript.personaFacts.timeLabel}
+                </div>
+              </div>
+              <ol className="list-decimal list-inside space-y-1 text-slate-600 leading-snug">
+                {liveCall.directorScript.beats.map((b, i) => (
+                  <li key={i}>{b}</li>
+                ))}
+              </ol>
+            </div>
+          )}
+          {liveCall.sipTelemetry && (
+            <div className="border-t border-slate-200 pt-3 space-y-2 text-[11px]">
+              <h4 className="font-semibold text-slate-900">SIP Telemetry</h4>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
+                <div>
+                  <dt className="text-slate-500">Local SIP port</dt>
+                  <dd className="font-mono text-slate-900 tabular-nums">
+                    {liveCall.sipTelemetry.localSipPort ?? '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Local RTP port</dt>
+                  <dd className="font-mono text-slate-900 tabular-nums">
+                    {liveCall.sipTelemetry.localRtpPort ?? '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Agent RTP port</dt>
+                  <dd className="font-mono text-slate-900 tabular-nums">
+                    {liveCall.sipTelemetry.agentRtpPort ?? '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">RTP tx / rx</dt>
+                  <dd className="font-mono text-slate-900 tabular-nums">
+                    {liveCall.sipTelemetry.packetsSent} / {liveCall.sipTelemetry.packetsReceived}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          )}
           {liveCall.targetKey === 'exotel' && (
             <p className="text-[11px] text-slate-500 border-t border-slate-200 pt-3">
               Exotel simulation: proves the <span className="font-mono">/ws/exotel</span> handler

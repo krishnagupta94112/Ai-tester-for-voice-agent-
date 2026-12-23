@@ -7,6 +7,7 @@ import {
   ALL_CATEGORIES,
   DAILY_QUOTA_PAUSE_MS,
   DEAD_AIR_THRESHOLD_MS,
+  getRoleKeyStatus,
   HARNESS_MODELS,
   INTER_CALL_PAUSE_MS,
   MIN_PATIENT_TURN_GAP_MS,
@@ -17,10 +18,14 @@ import {
 } from './config';
 import {
   cleanTrackedTestRecordsLocal,
+  getAllTimeQualityTagCounts,
   getAllTimeTotals,
+  getCurrentDayUtc,
+  getLiveSessionQuotaStatus,
   getRunById,
   getTrackedTestRecordCount,
   getTrackedTestRecords,
+  incrementLiveSessionUsage,
   insertRun,
   insertScenarioResult,
   listResultsByRun,
@@ -30,7 +35,13 @@ import {
   updateRun,
 } from './db';
 import {
+  buildFixedDirectorScript,
+  detectPatientDeviations,
+  detectSpeechMishears,
+} from './director';
+import {
   createSkippedModelJudgeOutput,
+  generateRandomizedDirectorScript,
   RateLimitQuotaError,
   runModelJudge,
   setModelCallListener,
@@ -41,8 +52,10 @@ import { buildRoundScenarios } from './scenarios';
 import { executeSipCall, type SipCallOutcome } from './sipClient';
 import type {
   BugRecord,
+  DirectorScript,
   LiveCallState,
   ModelJudgeOutput,
+  PatientDeviation,
   PersistedRunnerState,
   RunMode,
   RunnerStateSnapshot,
@@ -52,6 +65,7 @@ import type {
   ScenarioRunResult,
   SipCallTelemetry,
   SipIceMode,
+  SpeechMisheardItem,
   TargetKey,
   TestCategory,
 } from './types';
@@ -71,11 +85,16 @@ export interface HarnessRunnerDeps {
   executeVoiceCallFn?: (
     scenario: ScenarioDefinition,
     targetKey: TargetKey,
-    options?: { onLiveUpdate?: (live: LiveCallState) => void; abortSignal?: AbortSignal }
+    options?: {
+      directorScript?: DirectorScript;
+      onLiveUpdate?: (live: LiveCallState) => void;
+      abortSignal?: AbortSignal;
+    }
   ) => Promise<VoiceCallOutcome>;
   executeSipCallFn?: (
     scenario: ScenarioDefinition,
     options?: {
+      directorScript?: DirectorScript;
       iceMode?: SipIceMode;
       onLiveUpdate?: (live: LiveCallState) => void;
       abortSignal?: AbortSignal;
@@ -84,13 +103,20 @@ export interface HarnessRunnerDeps {
   runModelJudgeFn?: (
     scenario: ScenarioDefinition,
     transcript: ScenarioRunResult['transcript'],
-    targetKey: TargetKey
+    targetKey: TargetKey,
+    directorScript?: DirectorScript
   ) => Promise<ModelJudgeOutput>;
+  generateDirectorScriptFn?: (params: {
+    roundNumber: number;
+    indexInRound: number;
+    lastComboKey?: string | null;
+  }) => Promise<DirectorScript>;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   interCallPauseMs?: number;
   minPatientTurnGapMs?: number;
   rateLimitPauseMs?: number;
   dailyQuotaPauseMs?: number;
+  dailySessionCapOverride?: number | null;
   nowFn?: () => number;
   writeReportFilesFn?: (run: RunSummary, results: ScenarioRunResult[]) => string;
 }
@@ -156,6 +182,7 @@ export class HarnessRunner extends EventEmitter {
   private currentScenarioIndex = 0;
   private totalPlannedInRound = 0;
   private modelCallsCount = 0;
+  private roleCounters = { scriptRequests: 0, judgeRequests: 0, liveSessions: 0 };
   private pauseReason: string | null = null;
   private resumeAt: string | null = null;
   private lastError: string | null = null;
@@ -163,15 +190,18 @@ export class HarnessRunner extends EventEmitter {
   private runningPromise: Promise<RunSummary | null> | null = null;
   private inFlight = false;
   private stopAbortController: AbortController | null = null;
+  private lastComboKey: string | null = null;
 
   private readonly executeVoiceCallFn: NonNullable<HarnessRunnerDeps['executeVoiceCallFn']>;
   private readonly executeSipCallFn: NonNullable<HarnessRunnerDeps['executeSipCallFn']>;
   private readonly runModelJudgeFn: NonNullable<HarnessRunnerDeps['runModelJudgeFn']>;
+  private readonly generateDirectorScriptFn: NonNullable<HarnessRunnerDeps['generateDirectorScriptFn']>;
   private readonly sleepFn: NonNullable<HarnessRunnerDeps['sleepFn']>;
   private readonly interCallPauseMs: number;
   private readonly minPatientTurnGapMs: number;
   private readonly rateLimitPauseMs: number;
   private readonly dailyQuotaPauseMs: number;
+  private readonly dailySessionCapOverride?: number | null;
   private readonly nowFn: () => number;
   private readonly writeReportFilesFn: NonNullable<HarnessRunnerDeps['writeReportFilesFn']>;
 
@@ -180,17 +210,24 @@ export class HarnessRunner extends EventEmitter {
     this.executeVoiceCallFn = deps.executeVoiceCallFn ?? executeVoiceCall;
     this.executeSipCallFn = deps.executeSipCallFn ?? executeSipCall;
     this.runModelJudgeFn = deps.runModelJudgeFn ?? runModelJudge;
+    this.generateDirectorScriptFn = deps.generateDirectorScriptFn ?? generateRandomizedDirectorScript;
     this.sleepFn = deps.sleepFn ?? abortableSleep;
     this.interCallPauseMs = deps.interCallPauseMs ?? INTER_CALL_PAUSE_MS;
     this.minPatientTurnGapMs = deps.minPatientTurnGapMs ?? MIN_PATIENT_TURN_GAP_MS;
     this.rateLimitPauseMs = deps.rateLimitPauseMs ?? RATE_LIMIT_PAUSE_MS;
     this.dailyQuotaPauseMs = deps.dailyQuotaPauseMs ?? DAILY_QUOTA_PAUSE_MS;
+    this.dailySessionCapOverride = deps.dailySessionCapOverride;
     this.nowFn = deps.nowFn ?? (() => Date.now());
     this.writeReportFilesFn = deps.writeReportFilesFn ?? writeRunReportFiles;
   }
 
   public getSnapshot(): RunnerStateSnapshot {
     const allTime = getAllTimeTotals();
+    const allTimeTags = getAllTimeQualityTagCounts();
+    const liveSessionQuota = getLiveSessionQuotaStatus(
+      getCurrentDayUtc(this.nowFn()),
+      this.dailySessionCapOverride
+    );
     const startedMs = this.activeRun ? new Date(this.activeRun.startedAt).getTime() : 0;
     return {
       status: this.status,
@@ -223,6 +260,16 @@ export class HarnessRunner extends EventEmitter {
       trackedTestRecordCount: getTrackedTestRecordCount(),
       lastError: this.lastError,
       stopRequested: this.stopRequested,
+      patientModel: HARNESS_MODELS.patientLive,
+      roleKeys: getRoleKeyStatus(),
+      roleCounters: { ...this.roleCounters },
+      liveSessionQuota,
+      runDeviations: this.activeRun?.deviationCount ?? 0,
+      runMisheard: this.activeRun?.misheardCount ?? 0,
+      runSessionLost: this.activeRun?.sessionLostCount ?? 0,
+      allTimeDeviations: allTimeTags.deviations,
+      allTimeMisheard: allTimeTags.misheard,
+      allTimeSessionLost: allTimeTags.sessionLost,
       liveCall: this.liveCall,
     };
   }
@@ -296,6 +343,9 @@ export class HarnessRunner extends EventEmitter {
     if (run) {
       run.status = 'running';
       run.modelCallsCount = this.modelCallsCount;
+      this.roleCounters = run.roleCounters
+        ? { ...run.roleCounters }
+        : { scriptRequests: 0, judgeRequests: 0, liveSessions: 0 };
       this.activeResults = listResultsByRun(run.runId);
       updateRun(run);
     } else {
@@ -405,6 +455,10 @@ export class HarnessRunner extends EventEmitter {
       errored: 0,
       stoppedCount: 0,
       modelCallsCount: 0,
+      roleCounters: { scriptRequests: 0, judgeRequests: 0, liveSessions: 0 },
+      deviationCount: 0,
+      misheardCount: 0,
+      sessionLostCount: 0,
       status: 'running',
       startedAt: new Date(this.nowFn()).toISOString(),
       durationMs: 0,
@@ -440,6 +494,7 @@ export class HarnessRunner extends EventEmitter {
     this.roundNumber = 0;
     this.nextScenarioIndex = 0;
     this.modelCallsCount = 0;
+    this.roleCounters = { scriptRequests: 0, judgeRequests: 0, liveSessions: 0 };
     this.activeResults = [];
     this.stopAbortController = new AbortController();
 
@@ -548,6 +603,26 @@ export class HarnessRunner extends EventEmitter {
           this.persistState();
           this.broadcastState();
 
+          const isLiveCallScenario = !(scenario.category === 'whatsapp' && scenario.whatsappSubTest);
+          if (isLiveCallScenario) {
+            const quota = getLiveSessionQuotaStatus(
+              getCurrentDayUtc(this.nowFn()),
+              this.dailySessionCapOverride
+            );
+            if (quota.capReached && quota.dailyCap !== null) {
+              const capMsg = `Daily Live session cap reached (${quota.sessionsUsedToday}/${quota.dailyCap}).`;
+              this.pauseReason = capMsg;
+              this.resumeAt = new Date(this.nowFn() + this.dailyQuotaPauseMs).toISOString();
+              run.status = 'paused-quota';
+              run.limitations.push(capMsg);
+              this.status = 'paused-quota';
+              this.isContinuousOn = false;
+              this.persistState();
+              this.broadcastState();
+              break;
+            }
+          }
+
           const retryKey = `${this.roundNumber}:${scenario.code}`;
           let advanceIndex = true;
 
@@ -619,6 +694,9 @@ export class HarnessRunner extends EventEmitter {
         updateRun(run);
         this.persistState();
 
+        if (run.status === 'paused-quota') {
+          break;
+        }
         if (options.mode !== 'continuous' || this.stopRequested) {
           break;
         }
@@ -694,8 +772,12 @@ export class HarnessRunner extends EventEmitter {
     if (result.status === 'PASS') run.passed += 1;
     else if (result.status === 'FAIL') run.failed += 1;
     else if (result.status === 'STOPPED') run.stoppedCount = (run.stoppedCount ?? 0) + 1;
+    else if (result.patientSessionLost) run.sessionLostCount = (run.sessionLostCount ?? 0) + 1;
     else run.errored += 1;
+    if (result.patientDeviation) run.deviationCount = (run.deviationCount ?? 0) + 1;
+    if (result.speechMisheard) run.misheardCount = (run.misheardCount ?? 0) + 1;
     run.modelCallsCount = this.modelCallsCount;
+    run.roleCounters = { ...this.roleCounters };
     run.durationMs = Math.max(0, this.nowFn() - new Date(run.startedAt).getTime());
     updateRun(run);
     this.nextScenarioIndex = nextIdx;
@@ -855,19 +937,41 @@ export class HarnessRunner extends EventEmitter {
       };
     }
 
+    // Prepare single directed script: fixed for 28 scenarios, 1-shot gemini-3.5-flash-lite for randomized
+    let directorScript: DirectorScript;
+    if (scenario.isGenerated) {
+      this.roleCounters.scriptRequests += 1;
+      run.roleCounters = { ...this.roleCounters };
+      directorScript = await this.generateDirectorScriptFn({
+        roundNumber,
+        indexInRound: scenario.id,
+        lastComboKey: this.lastComboKey,
+      });
+    } else {
+      directorScript = buildFixedDirectorScript(scenario);
+    }
+    this.lastComboKey = directorScript.comboKey;
+
+    // Count Live session usage per UTC day and per-run role counter right before launching the call
+    this.roleCounters.liveSessions += 1;
+    run.roleCounters = { ...this.roleCounters };
+    incrementLiveSessionUsage(getCurrentDayUtc(this.nowFn()));
+
     // Live WebSocket voice scenario, Exotel simulation mode, or SIP/RTP Linphone call
     const onLiveUpdate = (live: LiveCallState) => {
-      this.liveCall = live;
-      this.emit('live-call', live);
+      this.liveCall = { ...live, directorScript };
+      this.emit('live-call', this.liveCall);
     };
     const callOutcome =
       run.targetKey === 'sip'
         ? await this.executeSipCallFn(scenario, {
+            directorScript,
             iceMode: run.sipIceMode ?? 'ice',
             onLiveUpdate,
             abortSignal,
           })
         : await this.executeVoiceCallFn(scenario, run.targetKey, {
+            directorScript,
             onLiveUpdate,
             abortSignal,
           });
@@ -875,6 +979,7 @@ export class HarnessRunner extends EventEmitter {
       'sipTelemetry' in callOutcome ? callOutcome.sipTelemetry : undefined;
     const exotelEvents = 'exotelEvents' in callOutcome ? callOutcome.exotelEvents : undefined;
     const stoppedByOwner = Boolean(callOutcome.stoppedByOwner || abortSignal?.aborted);
+    const patientSessionLost = Boolean(callOutcome.patientSessionLost && !stoppedByOwner);
 
     const createdIds: string[] = [];
     if (callOutcome.savedAppointment?.appointmentId) {
@@ -920,6 +1025,8 @@ export class HarnessRunner extends EventEmitter {
         targetUrl: run.targetUrl,
         status: 'STOPPED',
         stoppedByOwner: true,
+        scriptId: directorScript.scriptId,
+        directorScript,
         durationMs: Math.max(0, this.nowFn() - startMs),
         transportMode: callOutcome.transportMode,
         transcriptSourceNote: `stopped by owner — ${callOutcome.transcriptSourceNote}`,
@@ -932,6 +1039,8 @@ export class HarnessRunner extends EventEmitter {
           flags: [],
           modelUsed: 'skipped (stopped by owner)',
           skippedReason: 'stopped by owner',
+          patientDeviations: [],
+          speechMisheard: [],
         },
         savedAppointment: callOutcome.savedAppointment,
         createdAppointmentIds: createdIds,
@@ -945,6 +1054,62 @@ export class HarnessRunner extends EventEmitter {
         sipTelemetry,
         midCallFlags: callOutcome.midCallFlags,
         extractedFields: callOutcome.extractedFields,
+        bugs: [],
+        startedAt,
+        finishedAt: now,
+      };
+    }
+
+    if (patientSessionLost) {
+      return {
+        runId: run.runId,
+        roundNumber,
+        scenarioId: scenario.id,
+        scenarioCode: scenario.code,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        isGenerated: scenario.isGenerated,
+        targetKey: run.targetKey,
+        targetLabel:
+          run.targetKey === 'sip'
+            ? `${TARGET_DISPLAY_LABELS.sip} (${(run.sipIceMode ?? 'ice') === 'ice' ? 'ICE' : 'plain'})`
+            : TARGET_DISPLAY_LABELS[run.targetKey],
+        targetUrl: run.targetUrl,
+        status: 'ERROR',
+        patientSessionLost: true,
+        scriptId: directorScript.scriptId,
+        directorScript,
+        durationMs: Math.max(0, this.nowFn() - startMs),
+        transportMode: callOutcome.transportMode,
+        transcriptSourceNote: `patient-session-lost (NOT an agent failure) — ${callOutcome.transcriptSourceNote}`,
+        transcript: callOutcome.transcript,
+        ruleChecks: [],
+        modelJudge: {
+          verdict: 'PASS',
+          feelsLikeRealReceptionist: true,
+          notes: 'patient-session-lost — Live patient session dropped mid-call; excluded from agent failures.',
+          flags: [],
+          modelUsed: 'skipped (patient-session-lost)',
+          skippedReason: 'patient-session-lost',
+          patientDeviations: [],
+          speechMisheard: [],
+        },
+        savedAppointment: callOutcome.savedAppointment,
+        createdAppointmentIds: createdIds,
+        whatsappLogs: callOutcome.whatsappLogs,
+        emergencyDetected: callOutcome.emergencyDetected,
+        maxGapMs: callOutcome.maxGapMs,
+        hangupLatencyMs: callOutcome.hangupLatencyMs,
+        errorMessage: callOutcome.errorMessage || 'patient-session-lost',
+        audioRelativePath,
+        exotelEvents,
+        sipTelemetry,
+        midCallFlags: callOutcome.midCallFlags,
+        extractedFields: callOutcome.extractedFields,
+        patientDeviation: false,
+        patientDeviations: [],
+        speechMisheard: false,
+        speechMisheardItems: [],
         bugs: [],
         startedAt,
         finishedAt: now,
@@ -979,6 +1144,8 @@ export class HarnessRunner extends EventEmitter {
         targetKey: run.targetKey,
         targetUrl: run.targetUrl,
         status: 'ERROR',
+        scriptId: directorScript.scriptId,
+        directorScript,
         durationMs: Math.max(0, this.nowFn() - startMs),
         transportMode: 'unreachable',
         transcriptSourceNote: callOutcome.transcriptSourceNote,
@@ -991,6 +1158,8 @@ export class HarnessRunner extends EventEmitter {
           flags: [],
           modelUsed: HARNESS_MODELS.judge,
           skippedReason: callOutcome.errorMessage,
+          patientDeviations: [],
+          speechMisheard: [],
         },
         savedAppointment: null,
         createdAppointmentIds: [],
@@ -1005,6 +1174,109 @@ export class HarnessRunner extends EventEmitter {
         finishedAt: now,
       };
     }
+
+    const conversationTurns = callOutcome.transcript.filter(
+      (t) => t.speaker === 'agent' || t.speaker === 'patient'
+    ).length;
+
+    const extractedAgentSessionId =
+      'agentSessionId' in callOutcome ? callOutcome.agentSessionId : undefined;
+    const extractedSampleRates =
+      'audioSampleRates' in callOutcome ? callOutcome.audioSampleRates : undefined;
+    const extractedAgentDetails =
+      'agentCapturedDetails' in callOutcome ? callOutcome.agentCapturedDetails : undefined;
+    const extractedTimingMetrics =
+      'audioTimingMetrics' in callOutcome ? callOutcome.audioTimingMetrics : undefined;
+    const extractedTransportClose =
+      'transportCloseInfo' in callOutcome ? callOutcome.transportCloseInfo : undefined;
+    const extractedSpokenApptId =
+      'spokenAppointmentId' in callOutcome ? callOutcome.spokenAppointmentId : undefined;
+
+    // Harness regression guard: zero stored conversation turns is a harness error, never judged as normal PASS/FAIL.
+    if (conversationTurns === 0 && !callOutcome.patientSessionLost && !callOutcome.stoppedByOwner) {
+      const harnessErrMsg =
+        'Harness error: zero conversation turns stored (Live/WS transcripts missing).';
+      bugs.push({
+        runId: run.runId,
+        scenarioId: scenario.id,
+        scenarioCode: scenario.code,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        severity: 'rule-break',
+        source: 'rule-check',
+        bugKey: 'harness:zero-conversation-turns',
+        turn: 0,
+        quote: '',
+        expected: 'At least 1 stored patient/agent conversation turn',
+        summary: harnessErrMsg,
+        createdAt: now,
+      });
+      return {
+        runId: run.runId,
+        roundNumber,
+        scenarioId: scenario.id,
+        scenarioCode: scenario.code,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        isGenerated: scenario.isGenerated,
+        targetKey: run.targetKey,
+        targetLabel:
+          run.targetKey === 'sip'
+            ? `${TARGET_DISPLAY_LABELS.sip} (${(run.sipIceMode ?? 'ice') === 'ice' ? 'ICE' : 'plain'})`
+            : TARGET_DISPLAY_LABELS[run.targetKey],
+        targetUrl: run.targetUrl,
+        status: 'ERROR',
+        durationMs: Math.max(0, this.nowFn() - startMs),
+        transportMode: callOutcome.transportMode,
+        transcriptSourceNote: callOutcome.transcriptSourceNote,
+        transcript: callOutcome.transcript,
+        ruleChecks: [],
+        modelJudge: {
+          verdict: 'FAIL',
+          feelsLikeRealReceptionist: false,
+          notes: `${harnessErrMsg} Model judge skipped.`,
+          flags: [],
+          modelUsed: 'skipped (harness error)',
+          skippedReason: harnessErrMsg,
+          patientDeviations: [],
+          speechMisheard: [],
+        },
+        judgeRuleConflict: false,
+        agentSessionId: extractedAgentSessionId,
+        audioSampleRates: extractedSampleRates,
+        audioTimingMetrics: extractedTimingMetrics,
+        transportCloseInfo: extractedTransportClose,
+        spokenAppointmentId: extractedSpokenApptId,
+        agentCapturedDetails: extractedAgentDetails,
+        savedAppointment: callOutcome.savedAppointment,
+        createdAppointmentIds: createdIds,
+        whatsappLogs: callOutcome.whatsappLogs,
+        emergencyDetected: callOutcome.emergencyDetected,
+        maxGapMs: callOutcome.maxGapMs,
+        hangupLatencyMs: callOutcome.hangupLatencyMs,
+        errorMessage: harnessErrMsg,
+        audioRelativePath,
+        exotelEvents,
+        sipTelemetry,
+        midCallFlags: callOutcome.midCallFlags,
+        extractedFields: callOutcome.extractedFields,
+        stoppedByOwner: false,
+        scriptId: directorScript.scriptId,
+        directorScript,
+        patientDeviation: false,
+        patientDeviations: [],
+        speechMisheard: false,
+        speechMisheardItems: [],
+        patientSessionLost: false,
+        bugs,
+        startedAt,
+        finishedAt: now,
+      };
+    }
+
+    // Deviation guard & speech-misheard checks (never blamed on the agent)
+    const detDeviations = detectPatientDeviations(directorScript, callOutcome.transcript);
+    const detMisheard = detectSpeechMishears(directorScript, callOutcome.transcript, detDeviations);
 
     const ruleChecks = runDeterministicRuleChecks({
       scenario,
@@ -1037,9 +1309,11 @@ export class HarnessRunner extends EventEmitter {
       }
     }
 
+    const ruleChecksAllPassed = ruleChecks.every((r) => r.passed);
+
     // Token-saving gate: run model judge ONLY when rule checks fail or call looks suspicious
     const judgeDecision = shouldRunModelJudge({
-      ruleChecksPassed: ruleChecks.every((r) => r.passed),
+      ruleChecksPassed: ruleChecksAllPassed,
       midCallFlagsCount: callOutcome.midCallFlags?.length ?? 0,
       agentTurnCount: callOutcome.transcript.filter((t) => t.speaker === 'agent').length,
       hasErrorMessage: Boolean(callOutcome.errorMessage),
@@ -1047,9 +1321,32 @@ export class HarnessRunner extends EventEmitter {
       stoppedByOwner: false,
     });
 
-    const modelJudge = judgeDecision.shouldRun
-      ? await this.runModelJudgeFn(scenario, callOutcome.transcript, run.targetKey)
-      : createSkippedModelJudgeOutput();
+    let modelJudge: ModelJudgeOutput;
+    if (judgeDecision.shouldRun) {
+      this.roleCounters.judgeRequests += 1;
+      run.roleCounters = { ...this.roleCounters };
+      modelJudge = await this.runModelJudgeFn(
+        scenario,
+        callOutcome.transcript,
+        run.targetKey,
+        directorScript
+      );
+    } else {
+      modelJudge = createSkippedModelJudgeOutput();
+    }
+
+    // Merge deterministic + judge deviations and mishears (deduplicated, excluded from agent bugs)
+    const devMap = new Map<string, PatientDeviation>();
+    for (const d of [...detDeviations, ...(modelJudge.patientDeviations ?? [])]) {
+      devMap.set(`${d.field}:${d.turn}:${d.spoken}`, d);
+    }
+    const mergedDeviations = Array.from(devMap.values());
+
+    const misMap = new Map<string, SpeechMisheardItem>();
+    for (const m of [...detMisheard, ...(modelJudge.speechMisheard ?? [])]) {
+      misMap.set(`${m.field}:${m.turn}:${m.agentHeard}`, m);
+    }
+    const mergedMisheard = Array.from(misMap.values());
 
     for (const f of modelJudge.flags) {
       bugs.push({
@@ -1069,7 +1366,9 @@ export class HarnessRunner extends EventEmitter {
       });
     }
 
-    const allPassed = ruleChecks.every((r) => r.passed) && modelJudge.verdict === 'PASS' && bugs.length === 0;
+    // Deterministic rule FAIL ALWAYS overrides model judge PASS; flag conflict visibly.
+    const judgeRuleConflict = !ruleChecksAllPassed && modelJudge.verdict === 'PASS';
+    const allPassed = ruleChecksAllPassed && modelJudge.verdict === 'PASS' && bugs.length === 0;
 
     return {
       runId: run.runId,
@@ -1092,6 +1391,13 @@ export class HarnessRunner extends EventEmitter {
       transcript: callOutcome.transcript,
       ruleChecks,
       modelJudge,
+      judgeRuleConflict,
+      agentSessionId: extractedAgentSessionId,
+      audioSampleRates: extractedSampleRates,
+      audioTimingMetrics: extractedTimingMetrics,
+      transportCloseInfo: extractedTransportClose,
+      spokenAppointmentId: extractedSpokenApptId,
+      agentCapturedDetails: extractedAgentDetails,
       savedAppointment: callOutcome.savedAppointment,
       createdAppointmentIds: createdIds,
       whatsappLogs: callOutcome.whatsappLogs,
@@ -1105,6 +1411,13 @@ export class HarnessRunner extends EventEmitter {
       midCallFlags: callOutcome.midCallFlags,
       extractedFields: callOutcome.extractedFields,
       stoppedByOwner: false,
+      scriptId: directorScript.scriptId,
+      directorScript,
+      patientDeviation: mergedDeviations.length > 0,
+      patientDeviations: mergedDeviations,
+      speechMisheard: mergedMisheard.length > 0,
+      speechMisheardItems: mergedMisheard,
+      patientSessionLost: false,
       bugs,
       startedAt,
       finishedAt: now,

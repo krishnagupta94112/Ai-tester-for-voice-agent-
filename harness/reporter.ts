@@ -57,11 +57,14 @@ export function buildRecurringBugsFromResults(results: ScenarioRunResult[]): Rec
 export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
   const statusLabel = result.stoppedByOwner
     ? `${result.status} (stopped by owner)`
-    : result.status;
+    : result.patientSessionLost
+      ? `${result.status} (patient-session-lost)`
+      : result.status;
   const lines: string[] = [
     `# ${result.scenarioCode} — ${result.scenarioTitle}`,
     '',
     `- **Run ID:** \`${result.runId}\``,
+    `- **Script ID:** \`${result.scriptId || result.directorScript?.scriptId || 'n/a'}\``,
     `- **Target Label:** ${result.targetLabel || (result.targetKey === 'exotel' ? 'Exotel simulation' : result.targetKey === 'sip' ? 'SIP call' : result.targetKey)}`,
     `- **Category:** ${CATEGORY_LABELS[result.category]}`,
     `- **Status:** ${statusLabel}`,
@@ -71,6 +74,16 @@ export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
     `- **Max gap:** ${result.maxGapMs}ms`,
     `- **Emergency detected:** ${result.emergencyDetected ? 'yes' : 'no'}`,
   ];
+
+  if (result.patientDeviation) {
+    lines.push(`- **Tag:** \`patient-deviation\` (excluded from agent failures)`);
+  }
+  if (result.speechMisheard) {
+    lines.push(`- **Tag:** \`speech-misheard\` (excluded from agent blame)`);
+  }
+  if (result.patientSessionLost) {
+    lines.push(`- **Tag:** \`patient-session-lost\` (excluded from agent failures)`);
+  }
 
   if (result.extractedFields && Object.values(result.extractedFields).some(Boolean)) {
     const f = result.extractedFields;
@@ -103,6 +116,61 @@ export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
     lines.push(`- **Error:** ${result.errorMessage}`);
   }
 
+  if (result.directorScript) {
+    const f = result.directorScript.personaFacts;
+    lines.push('', '## Director Script', '');
+    lines.push(`- **Script ID:** \`${result.directorScript.scriptId}\` (${result.directorScript.source})`);
+    lines.push(
+      `- **Persona Facts:** Name=${f.name} | Age=${f.age} | Phone=${f.phone}${f.partialPhone ? ` (partial: ${f.partialPhone})` : ''} | Problem=${f.problem} | Dept/Doc=${f.departmentOrDoctor} | Date=${f.dateLabel} | Time=${f.timeLabel} | Language=${f.language}`
+    );
+    lines.push('- **Ordered Beats:**');
+    result.directorScript.beats.forEach((b, idx) => {
+      lines.push(`  ${idx + 1}. ${b}`);
+    });
+  }
+
+  if ((result.patientDeviations?.length ?? 0) > 0) {
+    lines.push('', '## Patient Deviations (Excluded from Agent Failures)', '');
+    for (const d of result.patientDeviations ?? []) {
+      lines.push(`- **Turn ${d.turn} · ${d.field}:** directed \`${d.directed}\`, spoken \`${d.spoken}\` — ${d.summary}`);
+    }
+  }
+
+  if ((result.speechMisheardItems?.length ?? 0) > 0) {
+    lines.push('', '## Speech Misheard (Excluded from Agent Blame)', '');
+    for (const m of result.speechMisheardItems ?? []) {
+      lines.push(`- **Turn ${m.turn} · ${m.field}:** intended \`${m.intended}\`, agent heard \`${m.agentHeard}\` — ${m.summary}`);
+    }
+  }
+
+  if (result.agentSessionId) {
+    lines.push(`- **Agent Session ID:** \`${result.agentSessionId}\``);
+  }
+  if (result.audioSampleRates) {
+    const r = result.audioSampleRates;
+    lines.push(
+      `- **Audio Sample Rates:** patientLive ${r.patientLiveOutHz}Hz → ${r.patientSentToAgentHz}Hz (${r.chunkBytesOutbound}B/${r.chunkMs}ms) · agent ${r.agentOutHz}Hz → ${r.agentFedToLiveHz}Hz`
+    );
+  }
+  if (result.audioTimingMetrics) {
+    const m = result.audioTimingMetrics;
+    lines.push(
+      `- **Audio Timing Metrics:** frames=${m.framesSent}, meanGap=${m.meanInterFrameGapMs}ms, maxGap=${m.maxInterFrameGapMs}ms, >250ms=${m.gapsOver250MsCount}, underruns=${m.bufferUnderruns}, midSilence=${m.midUtteranceSilenceFrames}, dropped=${m.patientAudioMsDropped}ms, stalls>1s=${m.patientStallsOver1sCount}`
+    );
+  }
+  if (result.transportCloseInfo) {
+    const c = result.transportCloseInfo;
+    lines.push(`- **Transport Close:** by=${c.initiatedBy}, code=${c.code ?? 'n/a'}, reason=${c.reason}`);
+  }
+  if (result.spokenAppointmentId) {
+    lines.push(`- **Spoken Appointment ID:** \`${result.spokenAppointmentId}\``);
+  }
+  if (result.judgeRuleConflict) {
+    lines.push(
+      `- **Conflict:** Deterministic rule checks **FAIL**, Model judge **${result.modelJudge.verdict}** — rule FAIL overrides judge PASS.`
+    );
+  }
+
   lines.push('', '## Transcript', '');
   if (result.transcript.length === 0) {
     lines.push('_No conversation turns captured._');
@@ -123,7 +191,7 @@ export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
 
   lines.push('', '## Model Judge', '');
   lines.push(`- **Model:** ${result.modelJudge.modelUsed}`);
-  lines.push(`- **Verdict:** ${result.modelJudge.verdict}`);
+  lines.push(`- **Verdict:** ${result.modelJudge.verdict}${result.judgeRuleConflict ? ' (CONFLICT: overridden by rule FAIL)' : ''}`);
   lines.push(`- **Feels like real receptionist:** ${result.modelJudge.feelsLikeRealReceptionist ? 'yes' : 'no'}`);
   lines.push(`- **Notes:** ${result.modelJudge.notes}`);
   if (result.modelJudge.flags.length > 0) {
@@ -142,6 +210,9 @@ export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
     lines.push(`- **Caller → Callee:** \`${s.callerUri}\` → \`${s.calleeUri}\``);
     lines.push(`- **Registered OK:** ${s.registeredOk ? 'yes' : 'no'}`);
     lines.push(`- **Negotiated codec:** ${s.negotiatedCodec}`);
+    lines.push(
+      `- **Harness local ports:** SIP=${s.localSipPort ?? 'none'}, RTP=${s.localRtpPort ?? 'none'}`
+    );
     lines.push(
       `- **Agent local RTP port:** ${s.agentRtpPort ?? 'none'} (${s.agentRtpPortInRange ? 'PASS: inside 10000–20000' : 'FAIL: outside 10000–20000'})`
     );
@@ -199,6 +270,9 @@ export function writeRunReportFiles(run: RunSummary, results: ScenarioRunResult[
       passed: run.passed,
       failed: run.failed,
       errored: run.errored,
+      deviationCount: run.deviationCount ?? 0,
+      misheardCount: run.misheardCount ?? 0,
+      sessionLostCount: run.sessionLostCount ?? 0,
       bugCount: allBugs.length,
     },
     recurringBugs: recurring,
@@ -218,6 +292,7 @@ export function writeRunReportFiles(run: RunSummary, results: ScenarioRunResult[
     `- **Started:** ${run.startedAt}`,
     `- **Duration:** ${(run.durationMs / 1000).toFixed(2)}s`,
     `- **Results:** ${run.passed} passed / ${run.failed} failed / ${run.errored} error / ${run.stoppedCount ?? 0} stopped (${results.length} total)`,
+    `- **Non-agent tags:** ${run.deviationCount ?? 0} patient-deviation / ${run.misheardCount ?? 0} speech-misheard / ${run.sessionLostCount ?? 0} patient-session-lost`,
     `- **Model calls made:** ${run.modelCallsCount ?? 0}`,
     '',
     '## Summary Table',
@@ -324,6 +399,9 @@ export function buildMorningFindingsMarkdown(
   const failed = results.filter((r) => r.status === 'FAIL').length;
   const errored = results.filter((r) => r.status === 'ERROR').length;
   const stoppedResults = results.filter((r) => r.status === 'STOPPED' || r.stoppedByOwner);
+  const deviationResults = results.filter((r) => r.patientDeviation);
+  const misheardResults = results.filter((r) => r.speechMisheard);
+  const sessionLostResults = results.filter((r) => r.patientSessionLost);
   const skippedJudgeCount = results.filter(
     (r) => r.modelJudge.skippedReason === 'model judge skipped (token saving)'
   ).length;
@@ -336,6 +414,9 @@ export function buildMorningFindingsMarkdown(
     `- **Calls reviewed:** ${results.length} (${passed} passed / ${failed} failed / ${errored} error / ${stoppedResults.length} stopped by owner)`,
     `- **Unique findings (repeats collapsed):** ${recurring.length}`,
     `- **Token-saving skips (model judge skipped):** ${skippedJudgeCount}`,
+    `- **Patient deviations (excluded from agent failures):** ${deviationResults.length}`,
+    `- **Speech mishears (excluded from agent blame):** ${misheardResults.length}`,
+    `- **Patient session lost (excluded from agent failures):** ${sessionLostResults.length}`,
     '',
     '## Collapsed Findings',
     '',
@@ -356,11 +437,41 @@ export function buildMorningFindingsMarkdown(
     lines.push('');
   }
 
+  if (deviationResults.length > 0) {
+    lines.push('## Patient Deviations (Excluded from Agent Failures)', '');
+    for (const dr of deviationResults) {
+      lines.push(
+        `- **${dr.runId} · ${dr.scenarioCode} (\`${dr.scriptId || 'n/a'}\`):** ${(dr.patientDeviations ?? []).map((d) => `${d.field} T${d.turn} (directed ${d.directed} vs spoken ${d.spoken})`).join('; ') || 'flagged'}`
+      );
+    }
+    lines.push('');
+  }
+
+  if (misheardResults.length > 0) {
+    lines.push('## Speech Mishears (Excluded from Agent Blame)', '');
+    for (const mr of misheardResults) {
+      lines.push(
+        `- **${mr.runId} · ${mr.scenarioCode} (\`${mr.scriptId || 'n/a'}\`):** ${(mr.speechMisheardItems ?? []).map((m) => `${m.field} T${m.turn} (intended ${m.intended} vs heard ${m.agentHeard})`).join('; ') || 'flagged'}`
+      );
+    }
+    lines.push('');
+  }
+
+  if (sessionLostResults.length > 0) {
+    lines.push('## Patient Session Lost (Excluded from Agent Failures)', '');
+    for (const sl of sessionLostResults) {
+      lines.push(
+        `- **${sl.runId} · ${sl.scenarioCode} (\`${sl.scriptId || 'n/a'}\`):** ${sl.errorMessage || 'Live session dropped mid-call'}`
+      );
+    }
+    lines.push('');
+  }
+
   if (stoppedResults.length > 0) {
     lines.push('## Stopped Calls (Partial Results Preserved)', '');
     for (const sr of stoppedResults) {
       lines.push(
-        `- **${sr.runId} · ${sr.scenarioCode} — ${sr.scenarioTitle}:** stopped by owner (${sr.transcript.length} turns saved)`
+        `- **${sr.runId} · ${sr.scenarioCode} (\`${sr.scriptId || 'n/a'}\`) — ${sr.scenarioTitle}:** stopped by owner (${sr.transcript.length} turns saved)`
       );
     }
     lines.push('');
