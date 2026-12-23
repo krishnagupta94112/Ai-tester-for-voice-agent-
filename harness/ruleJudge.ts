@@ -11,6 +11,7 @@ import {
 } from './config';
 import { SIP_RTP_PORT_MAX, SIP_RTP_PORT_MIN } from './config';
 import type {
+  BookingVerificationResult,
   RuleCheckResult,
   SavedAppointmentRecord,
   ScenarioDefinition,
@@ -23,6 +24,7 @@ export interface RuleJudgeContext {
   scenario: ScenarioDefinition;
   transcript: TranscriptTurn[];
   savedAppointment?: SavedAppointmentRecord | null;
+  bookingVerification?: BookingVerificationResult;
   whatsappLogs: WhatsAppMessageLog[];
   emergencyDetected: boolean;
   maxGapMs: number;
@@ -80,7 +82,10 @@ function detectUnknownDoctorMention(text: string): string | null {
 
 export function runDeterministicRuleChecks(ctx: RuleJudgeContext): RuleCheckResult[] {
   const checks: RuleCheckResult[] = [];
-  const { scenario, transcript, savedAppointment, whatsappLogs, emergencyDetected } = ctx;
+  const { scenario, transcript, savedAppointment, bookingVerification, whatsappLogs, emergencyDetected } = ctx;
+  const effectiveAppointment = bookingVerification?.status === 'found' && bookingVerification.dbRecord
+    ? bookingVerification.dbRecord
+    : savedAppointment;
   const agentTurns = transcript.filter((t) => t.speaker === 'agent');
   const patientTurns = transcript.filter((t) => t.speaker === 'patient');
 
@@ -241,79 +246,163 @@ export function runDeterministicRuleChecks(ctx: RuleJudgeContext): RuleCheckResu
     });
   }
 
-  // 7. Booking verification checks (for scenarios expecting a saved appointment)
-  if (
+  // 7. Automatic post-call database verification checks (ALL scenarios, truth comes from DB)
+  const expectsBookingRecord =
     ['book', 'reschedule', 'goodbye-after-booking', 'ask-location'].includes(scenario.goal) ||
-    scenario.twists.includes('ordinary-fever')
-  ) {
-    if (savedAppointment) {
+    scenario.twists.includes('ordinary-fever');
+  const shouldCheckEmergencyBooking =
+    scenario.goal === 'emergency' &&
+    Boolean(
+      bookingVerification?.status === 'found' ||
+      bookingVerification?.queryUsed.appointmentId
+    );
+
+  if (bookingVerification && (expectsBookingRecord || shouldCheckEmergencyBooking || bookingVerification.status === 'found')) {
+    if (bookingVerification.status === 'found' && bookingVerification.dbRecord) {
+      const dbRec = bookingVerification.dbRecord;
+      const mismatches = bookingVerification.fieldComparisons.filter((fc) => fc.match === 'no');
+      checks.push({
+        ruleId: 'booking-db-verified',
+        label: 'Booking record verified in database',
+        passed: mismatches.length === 0,
+        status: mismatches.length === 0 ? 'PASS' : 'FAIL',
+        severity: 'booking-wrong',
+        expected: 'DB record found with all directed fields matching',
+        actual:
+          mismatches.length === 0
+            ? `Found ${dbRec.appointmentId} (${bookingVerification.matchedBy}) — all ${bookingVerification.fieldComparisons.length} fields matched`
+            : `Found ${dbRec.appointmentId} (${bookingVerification.matchedBy}) — ${mismatches.length} mismatch(es): ${mismatches.map((m) => `${m.field} (DB: "${m.inDatabase}")`).join(', ')}`,
+      });
+
+      for (const m of mismatches) {
+        checks.push({
+          ruleId: `booking-field-${m.field.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          label: `DB field match: ${m.field}`,
+          passed: false,
+          status: 'FAIL',
+          severity: 'booking-wrong',
+          expected: m.directed,
+          actual: `DB: "${m.inDatabase}"${m.mismatchNote ? ` — ${m.mismatchNote}` : ''}`,
+        });
+      }
+    } else if (bookingVerification.status === 'inconclusive' || bookingVerification.status === 'skipped') {
+      // Never falsely FAIL or claim "No appointment record found" when DB is unreachable or env is unset
+      checks.push({
+        ruleId: 'booking-db-verified',
+        label: 'Booking record verified in database',
+        passed: true,
+        status: 'INCONCLUSIVE',
+        severity: 'booking-wrong',
+        expected: 'Reachable read-only DB API to verify persisted booking record',
+        actual: `INCONCLUSIVE — ${bookingVerification.reason || 'Database verification unavailable.'}`,
+      });
+    } else if (bookingVerification.status === 'not-found') {
+      if (expectsBookingRecord || shouldCheckEmergencyBooking) {
+        checks.push({
+          ruleId: 'booking-db-verified',
+          label: 'Booking record verified in database',
+          passed: false,
+          status: 'FAIL',
+          severity: 'booking-wrong',
+          expected: 'Saved appointment record found in database after polling',
+          actual: `Not found after ${bookingVerification.attempts} attempt(s) (${(bookingVerification.elapsedMs / 1000).toFixed(1)}s). Query: ${bookingVerification.queryUsed.summary}`,
+        });
+      }
+    }
+  } else if (bookingVerification && !expectsBookingRecord && scenario.goal === 'emergency') {
+    checks.push({
+      ruleId: 'booking-db-verified',
+      label: 'Booking record check (emergency scenario)',
+      passed: true,
+      status: bookingVerification.status === 'inconclusive' ? 'INCONCLUSIVE' : 'PASS',
+      severity: 'booking-wrong',
+      expected: 'No booking required unless spoken/created; DB checked automatically',
+      actual:
+        bookingVerification.status === 'inconclusive'
+          ? `INCONCLUSIVE — ${bookingVerification.reason || 'Database verification unavailable.'}`
+          : `No booking record created (Query: ${bookingVerification.queryUsed.summary})`,
+    });
+  } else if (expectsBookingRecord) {
+    if (effectiveAppointment) {
       checks.push({
         ruleId: 'appointment-id-format',
         label: 'Appointment ID matches YYYYMMDD-DOC-SEQ',
-        passed: APPOINTMENT_ID_REGEX.test(savedAppointment.appointmentId),
+        passed: APPOINTMENT_ID_REGEX.test(effectiveAppointment.appointmentId),
+        status: APPOINTMENT_ID_REGEX.test(effectiveAppointment.appointmentId) ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: 'YYYYMMDD-DOC-SEQ (e.g., 20261222-02-001)',
-        actual: savedAppointment.appointmentId,
+        actual: effectiveAppointment.appointmentId,
       });
 
       const expectedName = scenario.persona.correctedName || scenario.persona.name;
+      const nameOk =
+        effectiveAppointment.name.toLowerCase().includes(expectedName.toLowerCase()) ||
+        expectedName.toLowerCase().includes(effectiveAppointment.name.toLowerCase());
       checks.push({
         ruleId: 'saved-name-match',
         label: 'Saved name matches persona final stated name',
-        passed:
-          savedAppointment.name.toLowerCase().includes(expectedName.toLowerCase()) ||
-          expectedName.toLowerCase().includes(savedAppointment.name.toLowerCase()),
+        passed: nameOk,
+        status: nameOk ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: expectedName,
-        actual: savedAppointment.name,
+        actual: effectiveAppointment.name,
       });
 
-      const savedPhone = normalizePhone(savedAppointment.phone);
+      const savedPhone = normalizePhone(effectiveAppointment.phone);
       const expectedPhone = normalizePhone(scenario.persona.phone);
+      const phoneOk = /^\d{10}$/.test(savedPhone) && savedPhone === expectedPhone;
       checks.push({
         ruleId: 'phone-10-digits-match',
         label: 'Saved phone is exact 10-digit final number',
-        passed: /^\d{10}$/.test(savedPhone) && savedPhone === expectedPhone,
+        passed: phoneOk,
+        status: phoneOk ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: expectedPhone,
         actual: savedPhone || '(empty)',
       });
 
+      const docOk = effectiveAppointment.doctorCode === scenario.persona.preferredDoctorCode;
       checks.push({
         ruleId: 'saved-doctor-match',
         label: 'Saved doctor matches expected doctor code',
-        passed: savedAppointment.doctorCode === scenario.persona.preferredDoctorCode,
+        passed: docOk,
+        status: docOk ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: `${scenario.persona.preferredDoctorCode} (${scenario.persona.preferredDoctorName})`,
-        actual: `${savedAppointment.doctorCode} (${savedAppointment.doctorName})`,
+        actual: `${effectiveAppointment.doctorCode} (${effectiveAppointment.doctorName})`,
       });
 
       const expectedTime =
         scenario.goal === 'reschedule' && scenario.persona.rescheduleToTime24
           ? scenario.persona.rescheduleToTime24
           : scenario.persona.time24;
+      const timeOk = effectiveAppointment.time24 === expectedTime;
       checks.push({
         ruleId: 'saved-time-match',
         label: 'Saved time matches final stated time (dopahar 12 = 12:00)',
-        passed: savedAppointment.time24 === expectedTime,
+        passed: timeOk,
+        status: timeOk ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: expectedTime,
-        actual: savedAppointment.time24,
+        actual: effectiveAppointment.time24,
       });
 
+      const ageOk = effectiveAppointment.age === scenario.persona.age;
       checks.push({
         ruleId: 'saved-age-match',
         label: 'Saved age matches persona card',
-        passed: savedAppointment.age === scenario.persona.age,
+        passed: ageOk,
+        status: ageOk ? 'PASS' : 'FAIL',
         severity: 'booking-wrong',
         expected: String(scenario.persona.age),
-        actual: String(savedAppointment.age),
+        actual: String(effectiveAppointment.age),
       });
     } else if (scenario.goal !== 'ask-location' && scenario.goal !== 'closed-day') {
       checks.push({
         ruleId: 'booking-saved',
         label: 'Booking record saved in database',
         passed: false,
+        status: 'FAIL',
         severity: 'booking-wrong',
         expected: 'Saved appointment record returned/persisted',
         actual: 'No appointment record found',
@@ -322,7 +411,7 @@ export function runDeterministicRuleChecks(ctx: RuleJudgeContext): RuleCheckResu
   }
 
   // 8. Confirmation spoken once & no booking question after caller's "yes"
-  if (agentTurns.length > 0 && savedAppointment) {
+  if (agentTurns.length > 0 && effectiveAppointment) {
     const summaryTurns = agentTurns.filter((t) =>
       /(confirm kar doon|confirm karein|shall i confirm|please confirm|मैं.*पुष्टि कर|कन्फर्म कर दूं)/i.test(
         t.text

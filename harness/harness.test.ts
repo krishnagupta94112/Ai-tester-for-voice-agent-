@@ -71,6 +71,10 @@ import {
   SIP_NO_RTP_TIMEOUT_MS,
 } from './sipClient';
 import {
+  normalizeTimeTo24h,
+  verifyBookingInDatabase,
+} from './bookingVerifier';
+import {
   generateRandomizedDirectorScript,
   isDailyQuotaError,
   RateLimitQuotaError,
@@ -1392,6 +1396,23 @@ test('deterministic rule FAIL overrides model judge PASS and flags judgeRuleConf
   await withTempDb(async () => {
     const runner = new HarnessRunner({
       interCallPauseMs: 0,
+      verifyBookingInDatabaseFn: async (params) => ({
+        status: 'not-found',
+        source: '/api/qa/bookings',
+        matchedBy: 'none',
+        queryUsed: {
+          phone: params.scenario.persona.phone,
+          dateISO: params.scenario.persona.dateISO,
+          windowStart: params.callStartedAt,
+          windowEnd: params.callEndedAt,
+          summary: `phone=${params.scenario.persona.phone} | date=${params.scenario.persona.dateISO}`,
+        },
+        attempts: 6,
+        elapsedMs: 15000,
+        reason: 'No record returned after polling',
+        fieldComparisons: [],
+        verifiedAt: new Date().toISOString(),
+      }),
       executeVoiceCallFn: async (scenario) => {
         const out = makeCleanOutcome(scenario);
         // Remove booking record so deterministic booking rule FAILs
@@ -1589,5 +1610,379 @@ test('bindSipUdpSocket retries up to +10 on EADDRINUSE and errors clearly when e
   );
   assert.equal(exhaustedTried.length, 11);
 });
+
+// ---------- Automatic Post-Call Database Verification Tests ----------
+
+test('verifyBookingInDatabase returns INCONCLUSIVE when env is unset and never says No appointment record found', async () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-24T04:00:00Z'))[0];
+  const res = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:30.000Z',
+    transcript: [],
+    env: {},
+  });
+  assert.equal(res.status, 'inconclusive');
+  assert.equal(res.attempts, 0);
+  assert.ok(!res.reason?.toLowerCase().includes('no appointment record found'));
+  assert.equal(res.fieldComparisons.length, 7);
+  assert.ok(res.fieldComparisons.every((f) => f.match === 'inconclusive'));
+
+  const checks = runDeterministicRuleChecks({
+    scenario: s1,
+    transcript: [],
+    whatsappLogs: [],
+    emergencyDetected: false,
+    maxGapMs: 0,
+    bookingVerification: res,
+  });
+  const bookingCheck = checks.find((c) => c.ruleId === 'booking-db-verified');
+  assert.ok(bookingCheck);
+  assert.equal(bookingCheck.status, 'INCONCLUSIVE');
+  assert.equal(bookingCheck.passed, true, 'INCONCLUSIVE must never fail the booking check');
+  assert.ok(!bookingCheck.actual.toLowerCase().includes('no appointment record found'));
+});
+
+test('verifyBookingInDatabase redacts DEMO_API_TOKEN on auth failure and network error', async () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-24T04:00:00Z'))[0];
+  const secret = 'super-secret-bearer-token-998877';
+
+  const authFail = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:00.000Z',
+    transcript: [],
+    env: { DEMO_API_BASE_URL: 'https://api.example.test', DEMO_API_TOKEN: secret },
+    fetchFn: async () => new Response('Forbidden', { status: 403 }),
+    sleepFn: async () => {},
+  });
+  assert.equal(authFail.status, 'inconclusive');
+  assert.ok(authFail.reason?.includes('HTTP 403'));
+  assert.ok(!JSON.stringify(authFail).includes(secret));
+
+  let nowMs = 1_000_000;
+  const netFail = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:00.000Z',
+    transcript: [],
+    env: {
+      DEMO_API_BASE_URL: 'https://api.example.test',
+      DEMO_API_TOKEN: secret,
+      BOOKING_VERIFY_POLL_TIMEOUT_MS: '5000',
+      BOOKING_VERIFY_POLL_INTERVAL_MS: '2500',
+    },
+    fetchFn: async () => {
+      throw new Error(`ECONNREFUSED using ${secret}`);
+    },
+    sleepFn: async (ms) => {
+      nowMs += ms;
+    },
+    nowFn: () => nowMs,
+  });
+  assert.equal(netFail.status, 'inconclusive');
+  assert.ok(!JSON.stringify(netFail).includes(secret), 'token must be redacted from errors');
+});
+
+test('verifyBookingInDatabase polls up to 15s and matches by Appointment ID even after delayed persistence', async () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-24T04:00:00Z'))[0];
+  let nowMs = Date.parse('2026-12-24T04:02:00.000Z');
+  let fetchCalls = 0;
+
+  const res = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:30.000Z',
+    spokenAppointmentId: '20261224-04-004',
+    transcript: [],
+    agentCapturedDetails: { name: s1.persona.name, age: s1.persona.age, phone: s1.persona.phone },
+    env: {
+      DEMO_API_BASE_URL: 'https://api.example.test',
+      BOOKING_VERIFY_POLL_TIMEOUT_MS: '15000',
+      BOOKING_VERIFY_POLL_INTERVAL_MS: '2500',
+    },
+    fetchFn: async (input) => {
+      fetchCalls += 1;
+      const url = String(input);
+      // Persist on 3rd primary ID attempt
+      if (url.includes('appointmentId=20261224-04-004') && fetchCalls >= 5) {
+        return new Response(
+          JSON.stringify({
+            booking: {
+              appointment_id: '20261224-04-004',
+              patient_name: s1.persona.name,
+              patient_age: s1.persona.age,
+              patient_phone: `+91 ${s1.persona.phone}`,
+              doctor_code: s1.persona.preferredDoctorCode,
+              doctor_name: s1.persona.preferredDoctorName,
+              appointment_date: s1.persona.dateISO,
+              appointment_time: '10:00 AM',
+              status: 'confirmed',
+              created_at: '2026-12-24T04:01:25.000Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ bookings: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+    sleepFn: async (ms) => {
+      nowMs += ms;
+    },
+    nowFn: () => nowMs,
+  });
+
+  assert.equal(res.status, 'found');
+  assert.equal(res.matchedBy, 'appointment-id');
+  assert.equal(res.dbRecord?.appointmentId, '20261224-04-004');
+  assert.equal(res.attempts, 3);
+  assert.equal(normalizeTimeTo24h('10:00 AM'), '10:00');
+  const timeRow = res.fieldComparisons.find((f) => f.field === 'Time');
+  assert.equal(timeRow?.inDatabase, '10:00 AM', 'must keep DB time string verbatim');
+});
+
+test('verifyBookingInDatabase falls back to phone+date+window when spoken ID is missing and passes when fields match', async () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-24T04:00:00Z'))[0];
+  const requestedUrls: string[] = [];
+
+  const res = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:30.000Z',
+    // Simulate transcript parsing completely missing the spoken ID!
+    spokenAppointmentId: undefined,
+    transcript: [],
+    env: { DEMO_API_BASE_URL: 'https://api.example.test' },
+    fetchFn: async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          bookings: [
+            {
+              appointmentId: '20261224-02-007',
+              name: s1.persona.name,
+              age: s1.persona.age,
+              phone: s1.persona.phone,
+              doctorCode: s1.persona.preferredDoctorCode,
+              doctorName: s1.persona.preferredDoctorName,
+              dateISO: s1.persona.dateISO,
+              time24: s1.persona.time24,
+              status: 'confirmed',
+              createdAt: '2026-12-24T04:01:10.000Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+    sleepFn: async () => {},
+  });
+
+  assert.equal(res.status, 'found');
+  assert.equal(res.matchedBy, 'phone-date-window');
+  assert.ok(requestedUrls[0].includes(`phone=${s1.persona.phone}`));
+  assert.ok(requestedUrls[0].includes(`date=${s1.persona.dateISO}`));
+  assert.ok(res.fieldComparisons.every((f) => f.match === 'yes'));
+
+  const checks = runDeterministicRuleChecks({
+    scenario: s1,
+    transcript: [],
+    whatsappLogs: [],
+    emergencyDetected: false,
+    maxGapMs: 0,
+    bookingVerification: res,
+  });
+  const bc = checks.find((c) => c.ruleId === 'booking-db-verified');
+  assert.equal(bc?.passed, true);
+  assert.equal(bc?.status, 'PASS');
+});
+
+test('verifyBookingInDatabase flags not-found after 15s polling with exact query used and flags field mismatches verbatim', async () => {
+  const s1 = buildFixedScenarios(new Date('2026-12-24T04:00:00Z'))[0];
+  let nowMs = 1_000;
+  const notFoundRes = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:00.000Z',
+    spokenAppointmentId: '20261224-02-099',
+    transcript: [],
+    env: {
+      DEMO_API_BASE_URL: 'https://api.example.test',
+      BOOKING_VERIFY_POLL_TIMEOUT_MS: '15000',
+      BOOKING_VERIFY_POLL_INTERVAL_MS: '5000',
+    },
+    fetchFn: async () => new Response(JSON.stringify({ bookings: [] }), { status: 200 }),
+    sleepFn: async (ms) => {
+      nowMs += ms;
+    },
+    nowFn: () => nowMs,
+  });
+
+  assert.equal(notFoundRes.status, 'not-found');
+  assert.equal(notFoundRes.attempts, 4);
+  const nfChecks = runDeterministicRuleChecks({
+    scenario: s1,
+    transcript: [],
+    whatsappLogs: [],
+    emergencyDetected: false,
+    maxGapMs: 0,
+    bookingVerification: notFoundRes,
+  });
+  const nfCheck = nfChecks.find((c) => c.ruleId === 'booking-db-verified');
+  assert.equal(nfCheck?.passed, false);
+  assert.equal(nfCheck?.status, 'FAIL');
+  assert.ok(nfCheck?.actual.includes('20261224-02-099'));
+  assert.ok(nfCheck?.actual.includes(s1.persona.phone));
+  assert.ok(nfCheck?.actual.includes(s1.persona.dateISO));
+
+  // Field mismatch: DB saved "Pet" instead of directed name
+  const mismatchRes = await verifyBookingInDatabase({
+    scenario: s1,
+    targetKey: 'voice',
+    callStartedAt: '2026-12-24T04:00:00.000Z',
+    callEndedAt: '2026-12-24T04:01:00.000Z',
+    spokenAppointmentId: '20261224-02-010',
+    transcript: [],
+    env: { DEMO_API_BASE_URL: 'https://api.example.test' },
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          booking: {
+            appointmentId: '20261224-02-010',
+            name: 'Pet',
+            age: s1.persona.age,
+            phone: s1.persona.phone,
+            doctorCode: s1.persona.preferredDoctorCode,
+            doctorName: s1.persona.preferredDoctorName,
+            dateISO: s1.persona.dateISO,
+            time24: s1.persona.time24,
+            status: 'confirmed',
+          },
+        }),
+        { status: 200 }
+      ),
+    sleepFn: async () => {},
+  });
+
+  const nameRow = mismatchRes.fieldComparisons.find((f) => f.field === 'Patient name');
+  assert.equal(nameRow?.match, 'no');
+  assert.equal(nameRow?.inDatabase, 'Pet');
+
+  const mmChecks = runDeterministicRuleChecks({
+    scenario: s1,
+    transcript: [],
+    whatsappLogs: [],
+    emergencyDetected: false,
+    maxGapMs: 0,
+    bookingVerification: mismatchRes,
+  });
+  const mmCheck = mmChecks.find((c) => c.ruleId === 'booking-field-patient-name');
+  assert.equal(mmCheck?.passed, false);
+  assert.ok(mmCheck?.actual.includes('DB: "Pet"'));
+});
+
+test('runner runs automatic DB verification on S01, S22, and S26 and Findings includes the DB comparison table', async () => {
+  await withTempDb(async () => {
+    const verifiedCodes: string[] = [];
+    const runner = new HarnessRunner({
+      interCallPauseMs: 0,
+      verifyBookingInDatabaseFn: async (params) => {
+        verifiedCodes.push(params.scenario.code);
+        const s = params.scenario;
+        const apptId = `20261224-${s.persona.preferredDoctorCode}-00${s.id}`;
+        const dbRec = {
+          appointmentId: apptId,
+          name: s.persona.correctedName || s.persona.name,
+          age: s.persona.age,
+          phone: s.persona.phone,
+          doctorCode: s.persona.preferredDoctorCode,
+          doctorName: s.persona.preferredDoctorName,
+          dateISO: s.persona.dateISO,
+          time24: s.persona.time24,
+          status: 'confirmed' as const,
+          createdAt: params.callStartedAt,
+          updatedAt: params.callEndedAt,
+          isTestRecord: true,
+        };
+        return {
+          status: 'found',
+          source: '/api/qa/bookings',
+          matchedBy: 'phone-date-window',
+          queryUsed: {
+            phone: s.persona.phone,
+            dateISO: s.persona.dateISO,
+            windowStart: params.callStartedAt,
+            windowEnd: params.callEndedAt,
+            summary: `phone=${s.persona.phone} | date=${s.persona.dateISO}`,
+          },
+          attempts: 1,
+          elapsedMs: 120,
+          dbRecord: dbRec,
+          fieldComparisons: [
+            { field: 'Patient name', directed: dbRec.name, captured: dbRec.name, inDatabase: dbRec.name, match: 'yes' },
+            { field: 'Age', directed: String(dbRec.age), captured: String(dbRec.age), inDatabase: String(dbRec.age), match: 'yes' },
+            { field: 'Phone', directed: dbRec.phone, captured: dbRec.phone, inDatabase: dbRec.phone, match: 'yes' },
+            { field: 'Doctor', directed: `${dbRec.doctorCode} (${dbRec.doctorName})`, captured: dbRec.doctorName, inDatabase: `${dbRec.doctorCode} (${dbRec.doctorName})`, match: 'yes' },
+            { field: 'Date', directed: dbRec.dateISO, captured: dbRec.dateISO, inDatabase: dbRec.dateISO, match: 'yes' },
+            { field: 'Time', directed: dbRec.time24, captured: dbRec.time24, inDatabase: dbRec.time24, match: 'yes' },
+            { field: 'Appointment ID', directed: 'YYYYMMDD-DOC-SEQ', captured: '—', inDatabase: apptId, match: 'yes' },
+          ],
+          verifiedAt: params.callEndedAt,
+        };
+      },
+      executeVoiceCallFn: async (scenario) => {
+        const out = makeCleanOutcome(scenario);
+        // Simulate real /ws/voice: WS never emitted booking_saved and transcript missed spoken ID!
+        out.savedAppointment = null;
+        out.emergencyDetected = scenario.id === 22;
+        if (scenario.id === 22) {
+          out.transcript = [
+            { turn: 1, speaker: 'agent', text: 'Turant 108 ambulance aur emergency number 020-2555-0108 par call karein.', timestampMs: 100 },
+            { turn: 2, speaker: 'patient', text: 'Theek hai', timestampMs: 800 },
+          ];
+        } else if (scenario.id === 26) {
+          out.transcript = [
+            { turn: 1, speaker: 'agent', text: 'Lane 4 Shivajinagar Main Road, opposite Metro Gate 2.', timestampMs: 100 },
+            { turn: 2, speaker: 'patient', text: 'Shukriya', timestampMs: 800 },
+          ];
+        }
+        return out;
+      },
+      sleepFn: async () => {},
+      writeReportFilesFn: () => 'reports/mock',
+    });
+
+    const { runId } = runner.start({
+      mode: 'scenarios',
+      targetKey: 'voice',
+      scenarioIds: [1, 22, 26],
+    });
+    const summary = await runner.waitForIdle();
+    assert.deepEqual(verifiedCodes, ['S01', 'S22', 'S26'], 'DB verifier must run on ALL scenarios including S22 and S26');
+    assert.equal(summary?.passed, 3, 'S01/S22/S26 must all PASS when DB record matches');
+
+    const results = listResultsByRun(runId);
+    for (const r of results) {
+      assert.equal(r.bookingVerification?.status, 'found');
+      assert.ok(r.ruleChecks.some((c) => c.ruleId === 'booking-db-verified' && c.passed && c.status === 'PASS'));
+    }
+
+    const findingsMd = buildMorningFindingsMarkdown(results, runId);
+    assert.ok(findingsMd.includes('## Automatic Database Verification Tables'));
+    assert.ok(findingsMd.includes('| Field | Directed | Captured | In Database | Match |'));
+    assert.ok(findingsMd.includes('20261224-02-001'));
+  });
+});
+
 
 

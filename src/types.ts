@@ -306,6 +306,7 @@ export interface ScenarioRunResult {
     ruleId: string;
     label: string;
     passed: boolean;
+    status?: 'PASS' | 'FAIL' | 'INCONCLUSIVE';
     severity: BugSeverity;
     turn?: number;
     quote?: string;
@@ -343,6 +344,7 @@ export interface ScenarioRunResult {
     patientConfirmed?: boolean;
     needsReschedule?: boolean;
   } | null;
+  bookingVerification?: BookingVerificationResult;
   whatsappLogs: Array<{
     id: string;
     type: string;
@@ -426,6 +428,37 @@ export interface ScenarioCard {
     timeLabel: string;
     languageStyle: string;
   };
+}
+
+export type BookingVerificationStatus = 'found' | 'not-found' | 'inconclusive' | 'skipped';
+
+export interface BookingFieldComparison {
+  field: 'Patient name' | 'Age' | 'Phone' | 'Doctor' | 'Date' | 'Time' | 'Appointment ID';
+  directed: string;
+  captured: string;
+  inDatabase: string;
+  match: 'yes' | 'no' | 'inconclusive';
+  mismatchNote?: string;
+}
+
+export interface BookingVerificationResult {
+  status: BookingVerificationStatus;
+  source: string;
+  matchedBy: 'appointment-id' | 'phone-date-window' | 'none';
+  queryUsed: {
+    appointmentId?: string;
+    phone?: string;
+    dateISO?: string;
+    windowStart: string;
+    windowEnd: string;
+    summary: string;
+  };
+  attempts: number;
+  elapsedMs: number;
+  reason?: string;
+  dbRecord?: ScenarioRunResult['savedAppointment'];
+  fieldComparisons: BookingFieldComparison[];
+  verifiedAt: string;
 }
 
 export const CATEGORY_LABELS: Record<TestCategory, string> = {

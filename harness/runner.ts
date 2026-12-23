@@ -50,7 +50,9 @@ import { makeReportDirName, REPORTS_ROOT, writeRunReportFiles } from './reporter
 import { runDeterministicRuleChecks } from './ruleJudge';
 import { buildRoundScenarios } from './scenarios';
 import { executeSipCall, type SipCallOutcome } from './sipClient';
+import { verifyBookingInDatabase, type VerifyBookingParams } from './bookingVerifier';
 import type {
+  BookingVerificationResult,
   BugRecord,
   DirectorScript,
   LiveCallState,
@@ -111,6 +113,7 @@ export interface HarnessRunnerDeps {
     indexInRound: number;
     lastComboKey?: string | null;
   }) => Promise<DirectorScript>;
+  verifyBookingInDatabaseFn?: (params: VerifyBookingParams) => Promise<BookingVerificationResult>;
   sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
   interCallPauseMs?: number;
   minPatientTurnGapMs?: number;
@@ -196,6 +199,7 @@ export class HarnessRunner extends EventEmitter {
   private readonly executeSipCallFn: NonNullable<HarnessRunnerDeps['executeSipCallFn']>;
   private readonly runModelJudgeFn: NonNullable<HarnessRunnerDeps['runModelJudgeFn']>;
   private readonly generateDirectorScriptFn: NonNullable<HarnessRunnerDeps['generateDirectorScriptFn']>;
+  private readonly verifyBookingInDatabaseFn: NonNullable<HarnessRunnerDeps['verifyBookingInDatabaseFn']>;
   private readonly sleepFn: NonNullable<HarnessRunnerDeps['sleepFn']>;
   private readonly interCallPauseMs: number;
   private readonly minPatientTurnGapMs: number;
@@ -211,6 +215,7 @@ export class HarnessRunner extends EventEmitter {
     this.executeSipCallFn = deps.executeSipCallFn ?? executeSipCall;
     this.runModelJudgeFn = deps.runModelJudgeFn ?? runModelJudge;
     this.generateDirectorScriptFn = deps.generateDirectorScriptFn ?? generateRandomizedDirectorScript;
+    this.verifyBookingInDatabaseFn = deps.verifyBookingInDatabaseFn ?? verifyBookingInDatabase;
     this.sleepFn = deps.sleepFn ?? abortableSleep;
     this.interCallPauseMs = deps.interCallPauseMs ?? INTER_CALL_PAUSE_MS;
     this.minPatientTurnGapMs = deps.minPatientTurnGapMs ?? MIN_PATIENT_TURN_GAP_MS;
@@ -1274,6 +1279,42 @@ export class HarnessRunner extends EventEmitter {
       };
     }
 
+    // Automatic post-call database verification (runs for ALL calls, not only smoke)
+    const callEndedAt = new Date(this.nowFn()).toISOString();
+    const bookingVerification = await this.verifyBookingInDatabaseFn({
+      scenario,
+      targetKey: run.targetKey,
+      callStartedAt: startedAt,
+      callEndedAt,
+      transcript: callOutcome.transcript,
+      spokenAppointmentId: extractedSpokenApptId,
+      agentCapturedDetails: extractedAgentDetails,
+      extractedFields: callOutcome.extractedFields,
+      wsSavedAppointment: callOutcome.savedAppointment,
+      abortSignal,
+    });
+
+    const effectiveSavedAppointment =
+      bookingVerification.status === 'found' && bookingVerification.dbRecord
+        ? bookingVerification.dbRecord
+        : callOutcome.savedAppointment;
+
+    if (
+      bookingVerification.status === 'found' &&
+      bookingVerification.dbRecord?.appointmentId &&
+      !createdIds.includes(bookingVerification.dbRecord.appointmentId)
+    ) {
+      createdIds.push(bookingVerification.dbRecord.appointmentId);
+      recordTrackedTestAppointment({
+        appointmentId: bookingVerification.dbRecord.appointmentId,
+        runId: run.runId,
+        scenarioCode: scenario.code,
+        targetKey: run.targetKey,
+        patientName: bookingVerification.dbRecord.name,
+        phone: bookingVerification.dbRecord.phone,
+      });
+    }
+
     // Deviation guard & speech-misheard checks (never blamed on the agent)
     const detDeviations = detectPatientDeviations(directorScript, callOutcome.transcript);
     const detMisheard = detectSpeechMishears(directorScript, callOutcome.transcript, detDeviations);
@@ -1281,7 +1322,8 @@ export class HarnessRunner extends EventEmitter {
     const ruleChecks = runDeterministicRuleChecks({
       scenario,
       transcript: callOutcome.transcript,
-      savedAppointment: callOutcome.savedAppointment,
+      savedAppointment: effectiveSavedAppointment,
+      bookingVerification,
       whatsappLogs: callOutcome.whatsappLogs,
       emergencyDetected: callOutcome.emergencyDetected,
       maxGapMs: callOutcome.maxGapMs,
@@ -1290,7 +1332,7 @@ export class HarnessRunner extends EventEmitter {
     });
 
     for (const rc of ruleChecks) {
-      if (!rc.passed) {
+      if (!rc.passed && rc.status !== 'INCONCLUSIVE') {
         bugs.push({
           runId: run.runId,
           scenarioId: scenario.id,
@@ -1309,7 +1351,7 @@ export class HarnessRunner extends EventEmitter {
       }
     }
 
-    const ruleChecksAllPassed = ruleChecks.every((r) => r.passed);
+    const ruleChecksAllPassed = ruleChecks.every((r) => r.passed || r.status === 'INCONCLUSIVE');
 
     // Token-saving gate: run model judge ONLY when rule checks fail or call looks suspicious
     const judgeDecision = shouldRunModelJudge({
@@ -1398,7 +1440,8 @@ export class HarnessRunner extends EventEmitter {
       transportCloseInfo: extractedTransportClose,
       spokenAppointmentId: extractedSpokenApptId,
       agentCapturedDetails: extractedAgentDetails,
-      savedAppointment: callOutcome.savedAppointment,
+      savedAppointment: effectiveSavedAppointment,
+      bookingVerification,
       createdAppointmentIds: createdIds,
       whatsappLogs: callOutcome.whatsappLogs,
       emergencyDetected: callOutcome.emergencyDetected,

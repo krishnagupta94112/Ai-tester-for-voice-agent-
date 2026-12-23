@@ -268,6 +268,9 @@ function initSchema(db: DatabaseSync): void {
   if (!names.has('spoken_appointment_id')) {
     db.exec('ALTER TABLE scenario_results ADD COLUMN spoken_appointment_id TEXT;');
   }
+  if (!names.has('booking_verification_json')) {
+    db.exec('ALTER TABLE scenario_results ADD COLUMN booking_verification_json TEXT;');
+  }
 
   const runCols = db.prepare('PRAGMA table_info(runs)').all() as { name: string }[];
   const runNames = new Set(runCols.map((c) => c.name));
@@ -512,8 +515,8 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
         script_id, director_script_json, patient_deviation, patient_deviations_json,
         speech_misheard, speech_misheard_json, patient_session_lost,
         agent_session_id, audio_sample_rates_json, judge_rule_conflict, agent_captured_details_json,
-        audio_timing_json, transport_close_json, spoken_appointment_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        audio_timing_json, transport_close_json, spoken_appointment_id, booking_verification_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       result.runId,
@@ -560,7 +563,8 @@ export function insertScenarioResult(result: ScenarioRunResult): number {
       result.agentCapturedDetails ? JSON.stringify(result.agentCapturedDetails) : null,
       result.audioTimingMetrics ? JSON.stringify(result.audioTimingMetrics) : null,
       result.transportCloseInfo ? JSON.stringify(result.transportCloseInfo) : null,
-      result.spokenAppointmentId ?? null
+      result.spokenAppointmentId ?? null,
+      result.bookingVerification ? JSON.stringify(result.bookingVerification) : null
     );
 
   const bugStmt = db.prepare(`
@@ -697,6 +701,9 @@ function mapScenarioResultRow(row: Record<string, unknown>): ScenarioRunResult {
       : undefined,
     spokenAppointmentId: row.spoken_appointment_id
       ? String(row.spoken_appointment_id)
+      : undefined,
+    bookingVerification: row.booking_verification_json
+      ? JSON.parse(String(row.booking_verification_json))
       : undefined,
     targetLabel:
       row.target_key === 'exotel'

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Download, CheckCircle2, XCircle, Volume2, AlertTriangle } from 'lucide-react';
+import { X, Download, CheckCircle2, XCircle, Volume2, AlertTriangle, HelpCircle } from 'lucide-react';
 import { downloadAuthenticatedFile, fetchCallAudioObjectUrl } from '../api';
 import { CATEGORY_LABELS, formatDuration, type ScenarioRunResult } from '../types';
 
@@ -339,31 +339,145 @@ export function TranscriptModal({ result, loading, onClose }: TranscriptModalPro
             {/* Rule Checks */}
             <section className="space-y-2">
               <h3 className="text-xs font-semibold text-slate-900">
-                Deterministic Rule Checks ({result.ruleChecks.filter((r) => r.passed).length}/
-                {result.ruleChecks.length} passed)
+                Deterministic Rule Checks (
+                {result.ruleChecks.filter((r) => r.passed && r.status !== 'INCONCLUSIVE').length}/
+                {result.ruleChecks.length} passed
+                {result.ruleChecks.some((r) => r.status === 'INCONCLUSIVE')
+                  ? ` · ${result.ruleChecks.filter((r) => r.status === 'INCONCLUSIVE').length} inconclusive`
+                  : ''}
+                )
               </h3>
               {result.ruleChecks.length === 0 ? (
                 <p className="text-xs text-slate-500">Rule checks skipped due to transport error.</p>
               ) : (
                 <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
-                  {result.ruleChecks.map((rc) => (
-                    <div key={rc.ruleId} className="px-4 py-2.5 flex items-start gap-3 text-xs">
-                      {rc.passed ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-                      ) : (
-                        <XCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="font-medium text-slate-900">{rc.label}</div>
-                        <div className="text-slate-500 mt-0.5">
-                          Expected: {rc.expected} · Actual: {rc.actual}
+                  {result.ruleChecks.map((rc) => {
+                    const isInc = rc.status === 'INCONCLUSIVE';
+                    return (
+                      <div key={rc.ruleId} className="px-4 py-2.5 flex items-start gap-3 text-xs">
+                        {isInc ? (
+                          <HelpCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        ) : rc.passed ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-slate-900">
+                            {rc.label}
+                            {isInc && (
+                              <span className="ml-2 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                                INCONCLUSIVE
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-500 mt-0.5">
+                            Expected: {rc.expected} · Actual: {rc.actual}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
+
+            {/* Automatic Database Verification */}
+            {result.bookingVerification && (() => {
+              const bv = result.bookingVerification;
+              const hasMismatch = bv.fieldComparisons.some((f) => f.match === 'no');
+              const isPass = bv.status === 'found' && !hasMismatch;
+              const isInconclusive = bv.status === 'inconclusive' || bv.status === 'skipped';
+              const statusLabel = isPass
+                ? 'PASS'
+                : isInconclusive
+                  ? 'INCONCLUSIVE'
+                  : bv.status === 'found'
+                    ? 'FAIL (mismatch)'
+                    : 'NOT FOUND';
+              const statusTone = isPass
+                ? 'text-emerald-700'
+                : isInconclusive
+                  ? 'text-amber-700'
+                  : 'text-red-700';
+              return (
+                <section className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Automatic Database Verification
+                    </h3>
+                    <span className={`text-xs font-semibold ${statusTone}`}>{statusLabel}</span>
+                  </div>
+                  <div className="border border-slate-200 rounded-lg overflow-hidden text-xs">
+                    <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 space-y-1 text-slate-600">
+                      <div>
+                        <span className="font-medium text-slate-800">Query:</span>{' '}
+                        <span className="font-mono text-[11px] break-all">{bv.queryUsed.summary}</span>
+                      </div>
+                      <div>
+                        <span className="font-medium text-slate-800">Source:</span>{' '}
+                        <span className="font-mono">{bv.source}</span> · matched by{' '}
+                        <span className="font-mono">{bv.matchedBy}</span> · {bv.attempts} attempt(s) /{' '}
+                        {(bv.elapsedMs / 1000).toFixed(1)}s
+                        {bv.dbRecord?.appointmentId && (
+                          <>
+                            {' '}· DB ID:{' '}
+                            <span className="font-mono font-medium text-slate-900">
+                              {bv.dbRecord.appointmentId}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {bv.reason && (
+                        <div className={isInconclusive ? 'text-amber-800 font-medium' : 'text-red-700 font-medium'}>
+                          {bv.reason}
+                        </div>
+                      )}
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead className="bg-white border-b border-slate-200 text-[11px] text-slate-500 uppercase tracking-wide">
+                          <tr>
+                            <th className="px-3 py-2 font-medium">Field</th>
+                            <th className="px-3 py-2 font-medium">Directed</th>
+                            <th className="px-3 py-2 font-medium">Captured</th>
+                            <th className="px-3 py-2 font-medium">In Database</th>
+                            <th className="px-3 py-2 font-medium">Match</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {bv.fieldComparisons.map((row) => (
+                            <tr key={row.field} className={row.match === 'no' ? 'bg-red-50/40' : ''}>
+                              <td className="px-3 py-2 font-medium text-slate-800 whitespace-nowrap">
+                                {row.field}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                                {row.directed}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                                {row.captured}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[11px] text-slate-900">
+                                {row.inDatabase}
+                              </td>
+                              <td className="px-3 py-2 font-semibold whitespace-nowrap">
+                                {row.match === 'yes' ? (
+                                  <span className="text-emerald-700">yes</span>
+                                ) : row.match === 'no' ? (
+                                  <span className="text-red-700">no</span>
+                                ) : (
+                                  <span className="text-amber-700">inconclusive</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* Model Judge */}
             <section className="space-y-2">

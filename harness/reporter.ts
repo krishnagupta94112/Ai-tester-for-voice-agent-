@@ -1,9 +1,65 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CATEGORY_LABELS, FREE_TIER_LIMIT_NOTES } from './config';
-import type { BugRecord, RecurringBugAggregate, RunSummary, ScenarioRunResult, TestCategory } from './types';
+import type {
+  BookingVerificationResult,
+  BugRecord,
+  RecurringBugAggregate,
+  RunSummary,
+  ScenarioRunResult,
+  TestCategory,
+} from './types';
 
 export const REPORTS_ROOT = path.resolve('./reports');
+
+function escapeMdCell(val: string): string {
+  return String(val ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+}
+
+export function formatBookingVerificationMarkdown(
+  bv: BookingVerificationResult,
+  heading = '## Automatic Database Verification'
+): string[] {
+  const verdictLabel =
+    bv.status === 'found'
+      ? bv.fieldComparisons.some((f) => f.match === 'no')
+        ? 'FAIL (record found, field mismatch)'
+        : 'PASS (record found & matched)'
+      : bv.status === 'not-found'
+        ? 'NOT FOUND'
+        : bv.status === 'inconclusive'
+          ? 'INCONCLUSIVE'
+          : 'SKIPPED';
+
+  const lines: string[] = [
+    heading,
+    '',
+    `- **Status:** ${verdictLabel}`,
+    `- **Source:** \`${bv.source}\``,
+    `- **Matched by:** ${bv.matchedBy}`,
+    `- **Attempts / Elapsed:** ${bv.attempts} attempt(s) / ${(bv.elapsedMs / 1000).toFixed(1)}s`,
+    `- **Query used:** \`${bv.queryUsed.summary}\``,
+  ];
+  if (bv.dbRecord?.appointmentId) {
+    lines.push(`- **DB Appointment ID:** \`${bv.dbRecord.appointmentId}\``);
+  }
+  if (bv.reason) {
+    lines.push(`- **Reason:** ${bv.reason}`);
+  }
+  lines.push('', '| Field | Directed | Captured | In Database | Match |', '| --- | --- | --- | --- | --- |');
+  for (const row of bv.fieldComparisons) {
+    const matchText =
+      row.match === 'yes'
+        ? 'yes'
+        : row.match === 'no'
+          ? 'no'
+          : 'inconclusive';
+    lines.push(
+      `| ${escapeMdCell(row.field)} | ${escapeMdCell(row.directed)} | ${escapeMdCell(row.captured)} | ${escapeMdCell(row.inDatabase)} | ${matchText} |`
+    );
+  }
+  return lines;
+}
 
 export function makeReportDirName(iso: string): string {
   return iso.replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
@@ -184,9 +240,14 @@ export function formatTranscriptMarkdown(result: ScenarioRunResult): string {
   lines.push('', '## Deterministic Rule Checks', '');
   lines.push('| Rule | Status | Expected | Actual |', '| --- | --- | --- | --- |');
   for (const rc of result.ruleChecks) {
+    const statusText = rc.status ?? (rc.passed ? 'PASS' : 'FAIL');
     lines.push(
-      `| ${rc.label} | ${rc.passed ? 'PASS' : 'FAIL'} | ${rc.expected.replace(/\|/g, '\\|')} | ${rc.actual.replace(/\|/g, '\\|')} |`
+      `| ${escapeMdCell(rc.label)} | ${statusText} | ${escapeMdCell(rc.expected)} | ${escapeMdCell(rc.actual)} |`
     );
+  }
+
+  if (result.bookingVerification) {
+    lines.push('', ...formatBookingVerificationMarkdown(result.bookingVerification));
   }
 
   lines.push('', '## Model Judge', '');
@@ -435,6 +496,21 @@ export function buildMorningFindingsMarkdown(
       );
     }
     lines.push('');
+  }
+
+  const dbVerifiedResults = results.filter((r) => Boolean(r.bookingVerification));
+  if (dbVerifiedResults.length > 0) {
+    lines.push('## Automatic Database Verification Tables', '');
+    for (const r of dbVerifiedResults) {
+      const bv = r.bookingVerification!;
+      lines.push(
+        ...formatBookingVerificationMarkdown(
+          bv,
+          `### ${r.runId} · ${r.scenarioCode} — ${r.scenarioTitle}`
+        ),
+        ''
+      );
+    }
   }
 
   if (deviationResults.length > 0) {
